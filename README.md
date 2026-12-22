@@ -10,7 +10,8 @@ upload or processing server.
    is appended to the selected matching track. Audio from a video is imported
    as a separate audio clip, initially aligned with the video's visible range.
 2. Add video and audio tracks below the timeline. Tracks play simultaneously;
-   higher video tracks appear in front. Select a track to change its opacity,
+   new video tracks start at the top, and higher video tracks appear in front.
+   Recordings with audio create a new audio track. Select a track to change its opacity,
    size, position, or volume, or to change its ordering.
 3. Select a clip for its segment editor. Drag its right edge to resize it and
    ripple later clips on that track. Images hold for the chosen duration;
@@ -41,7 +42,7 @@ upload or processing server.
    Odd dimensions are rounded up to even values for H.264. Content is fitted
    and centered within that frame. Select **Render preview**, then play or
    download the resulting MP4. **Cancel render** stops an ongoing render as
-   soon as the current processing step finishes.
+   soon as the current processing step finishes. Rendering closes the camera.
 
 The preview is rendered using the same pipeline as the download, so it takes
 time to prepare. The segment preview shows that segment's framing, not the
