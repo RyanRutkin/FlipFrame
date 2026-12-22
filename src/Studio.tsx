@@ -8,6 +8,10 @@ import { FPS } from './timeline'
 import { applySegmentDraft, draftFromClip, updateDraft } from './segmentDraft'
 import type { SegmentDraft } from './segmentDraft'
 import VisualEditor from './VisualEditor'
+import BufferedNumber from './BufferedNumber'
+import GroupEditor from './GroupEditor'
+import { copyGroup, deleteGroup, pasteGroup } from './groupEdit'
+import type { GroupClipboard } from './groupEdit'
 import './App.css'
 
 const PIXELS_PER_SECOND = 80
@@ -45,27 +49,6 @@ function SourcePreview({ clip }: { clip: AudioClip }) {
   return <audio ref={audioRef} controls aria-label={`Source preview: ${clip.file.name}`} />
 }
 
-function BufferedNumber({ value, onCommit, min = -Infinity, max = Infinity, integer = false }: {
-  value: number; onCommit: (value: number) => void; min?: number; max?: number; integer?: boolean
-}) {
-  const [text, setText] = useState(String(Number(value.toFixed(3))))
-  const [error, setError] = useState(false)
-  const [editing, setEditing] = useState(false)
-  return <>
-    <input type="text" inputMode={min < 0 ? 'text' : integer ? 'numeric' : 'decimal'} value={editing ? text : String(Number(value.toFixed(3)))} aria-invalid={error}
-      onFocus={() => { if (!editing) { setText(String(Number(value.toFixed(3)))); setEditing(true) } }}
-      onChange={(event) => { setText(event.target.value); setEditing(true); setError(false) }}
-      onBlur={() => {
-        const next = text.trim() === '' ? NaN : Number(text)
-        if (!Number.isFinite(next) || next < min || next > max || (integer && !Number.isInteger(next))) {
-          setError(true); return
-        }
-        onCommit(next); setEditing(false)
-      }} />
-    {error && <span className="field-error">Enter a valid value{Number.isFinite(min) && Number.isFinite(max) ? ` between ${min} and ${max}` : ''}.</span>}
-  </>
-}
-
 function ClipThumbnail({ clip }: { clip: VisualClip }) {
   const imageRef = useRef<HTMLImageElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
@@ -86,9 +69,12 @@ function Studio() {
   const tracksRef = useRef(tracks)
   const [selectedTrackId, setSelectedTrackId] = useState('video-1')
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([])
+  const [multiSelecting, setMultiSelecting] = useState(false)
   const [selectionStart, setSelectionStart] = useState(0)
   const [selectionEnd, setSelectionEnd] = useState(0)
   const [clipboard, setClipboard] = useState<Clip | null>(null)
+  const [groupClipboard, setGroupClipboard] = useState<GroupClipboard | null>(null)
   const [page, setPage] = useState(0)
   const [pixelsPerSecond, setPixelsPerSecond] = useState(PIXELS_PER_SECOND)
   const [inspectorOpen, setInspectorOpen] = useState(false)
@@ -116,9 +102,15 @@ function Studio() {
   const recordRequestRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const dragRef = useRef<{ trackId: string; clipId: string; x: number; duration: number } | null>(null)
+  const longPressRef = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null)
+  const suppressClickRef = useRef<string | null>(null)
 
   const selectedTrack = tracks.find((track) => track.id === selectedTrackId)
   const selectedClip = selectedTrack?.clips.find((clip) => clip.id === selectedClipId)
+  const selectedEntries = tracks.flatMap((track) => track.clips
+    .filter((clip) => selectedClipIds.includes(clip.id)).map((clip) => ({ trackId: track.id, clip })))
+  const isGroup = selectedEntries.length > 1
+  const hasClipboard = !!clipboard || !!groupClipboard
   const loading = pending > 0
   const duration = projectDuration(tracks)
   const visualCount = tracks.reduce((count, track) => count + (track.kind === 'video' ? track.clips.length : 0), 0)
@@ -133,6 +125,7 @@ function Studio() {
   useEffect(() => () => {
     cameraRequestRef.current++
     recordRequestRef.current++
+    if (longPressRef.current) clearTimeout(longPressRef.current.timer)
     const recorder = recorderRef.current
     if (recorder && recorder.state !== 'inactive') {
       recorder.ondataavailable = null
@@ -160,12 +153,14 @@ function Studio() {
   }
 
   function select(trackId: string, clipId: string | null, open = true) {
-    if (draftDirty && (trackId !== selectedTrackId || clipId !== selectedClipId)) {
+    if (draftDirty && (isGroup || trackId !== selectedTrackId || clipId !== selectedClipId)) {
       setMessage('Save or discard segment changes before selecting another clip.')
       return
     }
     setSelectedTrackId(trackId)
     setSelectedClipId(clipId)
+    setSelectedClipIds(clipId ? [clipId] : [])
+    setMultiSelecting(false)
     const clip = tracksRef.current.find((track) => track.id === trackId)?.clips.find((item) => item.id === clipId)
     if (!draftDirty) setDraft(clip ? draftFromClip(clip) : null)
     setSelectionStart(0)
@@ -173,6 +168,45 @@ function Studio() {
     const index = tracksRef.current.findIndex((track) => track.id === trackId)
     if (index >= 0) setPage(Math.floor(index / TRACKS_PER_PAGE))
     if (open) setInspectorOpen(true)
+  }
+
+  function toggleClip(trackId: string, clipId: string, keepExisting = false) {
+    if (draftDirty) {
+      setMessage('Save or discard segment changes before changing the selection.')
+      return
+    }
+    const alreadySelected = selectedClipIds.includes(clipId)
+    const next = alreadySelected && !keepExisting
+      ? selectedClipIds.filter((id) => id !== clipId)
+      : alreadySelected ? selectedClipIds : [...selectedClipIds, clipId]
+    setSelectedClipIds(next)
+    const primaryId = next.includes(clipId) ? clipId : next.at(-1) ?? null
+    const primaryTrack = tracksRef.current.find((track) => track.clips.some((clip) => clip.id === primaryId))
+    setSelectedTrackId(primaryTrack?.id ?? trackId)
+    setSelectedClipId(primaryId)
+    const clip = primaryTrack?.clips.find((item) => item.id === primaryId)
+    setDraft(clip ? draftFromClip(clip) : null)
+    setSelectionStart(0); setSelectionEnd(clip?.duration ?? 0)
+  }
+
+  function cancelLongPress() {
+    if (longPressRef.current) clearTimeout(longPressRef.current.timer)
+    longPressRef.current = null
+  }
+
+  function startLongPress(event: ReactPointerEvent<HTMLButtonElement>, trackId: string, clipId: string) {
+    if (event.pointerType !== 'touch' || busy || loading || draftDirty) return
+    cancelLongPress()
+    const { clientX: x, clientY: y } = event
+    const timer = setTimeout(() => {
+      longPressRef.current = null
+      suppressClickRef.current = clipId
+      toggleClip(trackId, clipId, true)
+      setMultiSelecting(true)
+      setInspectorOpen(false)
+      setMessage('Tap clips to select them, then choose Edit selected.')
+    }, 500)
+    longPressRef.current = { timer, x, y }
   }
 
   function editTrack(trackId: string, update: (track: Track) => Track) {
@@ -412,8 +446,15 @@ function Studio() {
   function copySelection(range: boolean) {
     if (!selectedClip) return
     try {
+      if (isGroup) {
+        setGroupClipboard(copyGroup(tracksRef.current, selectedClipIds))
+        setClipboard(null)
+        setMessage('Clips copied.')
+        return
+      }
       const copied = range ? sliceClip(selectedClip, selectionStart, selectionEnd) : { ...selectedClip }
       setClipboard(copied)
+      setGroupClipboard(null)
       setMessage(range ? 'Selection copied.' : 'Clip copied.')
     } catch (error) { setMessage(messageOf(error)) }
   }
@@ -421,24 +462,101 @@ function Studio() {
   function removeSelection(range: boolean, cut = false) {
     if (!selectedTrack || !selectedClip) return
     try {
+      if (isGroup) {
+        const copied = cut ? copyGroup(tracksRef.current, selectedClipIds) : null
+        const next = deleteGroup(tracksRef.current, selectedClipIds)
+        commit(next)
+        if (copied) { setGroupClipboard(copied); setClipboard(null) }
+        setSelectedClipId(null); setSelectedClipIds([]); setMultiSelecting(false)
+        setMessage(cut ? 'Clips cut.' : 'Clips deleted.')
+        return
+      }
       const from = range ? selectionStart : 0
       const to = range ? selectionEnd : selectedClip.duration
       const copied = cut ? sliceClip(selectedClip, from, to) : null
       const next = deleteRange(selectedTrack, selectedClip.id, from, to)
       commit(tracksRef.current.map((track) => track.id === next.id ? next : track))
-      if (copied) setClipboard(copied)
+      if (copied) { setClipboard(copied); setGroupClipboard(null) }
       setSelectedClipId(null)
+      setSelectedClipIds([])
       setMessage(cut ? 'Selection cut.' : range ? 'Selection deleted.' : 'Clip deleted.')
     } catch (error) { setMessage(messageOf(error)) }
   }
 
   function pasteClip() {
-    if (!selectedTrack || !clipboard) return
     try {
+      if (groupClipboard) {
+        const at = selectedEntries.length
+          ? Math.max(...selectedEntries.map(({ clip }) => clip.start + clip.duration))
+          : projectDuration(tracksRef.current)
+        commit(pasteGroup(tracksRef.current, groupClipboard, at))
+        setMessage('Clips pasted on their original tracks.')
+        return
+      }
+      if (!selectedTrack || !clipboard) return
       const at = selectedClip ? selectedClip.start + selectedClip.duration : trackEnd(selectedTrack)
       const next = insertClip(selectedTrack, clipboard, at)
       commit(tracksRef.current.map((track) => track.id === next.id ? next : track))
       setMessage('Clip pasted after the selection.')
+    } catch (error) { setMessage(messageOf(error)) }
+  }
+
+  function copyGroupRange(range: { start: number; end: number }) {
+    try {
+      setGroupClipboard(copyGroup(tracksRef.current, selectedClipIds, range))
+      setClipboard(null)
+      setMessage('Selection copied from all selected clips.')
+    } catch (error) { setMessage(messageOf(error)) }
+  }
+
+  function removeGroupRange(range: { start: number; end: number }, cut: boolean) {
+    try {
+      const copied = cut ? copyGroup(tracksRef.current, selectedClipIds, range) : null
+      const next = deleteGroup(tracksRef.current, selectedClipIds, range)
+      commit(next)
+      if (copied) { setGroupClipboard(copied); setClipboard(null) }
+      setSelectedClipId(null); setSelectedClipIds([]); setMultiSelecting(false)
+      setMessage(cut ? 'Selection cut from all selected clips.' : 'Selection deleted from all selected clips.')
+    } catch (error) { setMessage(messageOf(error)) }
+  }
+
+  function moveGroupToTrack(targetId: string) {
+    try {
+      const current = tracksRef.current
+      const target = current.find((track) => track.id === targetId)
+      if (!target || selectedEntries.some(({ clip }) => (clip.kind === 'audio') !== (target.kind === 'audio'))) {
+        throw new Error('Choose a matching track for all selected clips.')
+      }
+      const wanted = new Set(selectedClipIds)
+      const next = current.map((track): Track => {
+        if (track.kind === 'video') {
+          const clips = track.clips.filter((clip) => !wanted.has(clip.id))
+          if (track.id === targetId) {
+            for (const { clip } of selectedEntries) {
+              if (clip.kind === 'audio') throw new Error('Choose a matching track.')
+              clips.push(clip)
+            }
+          }
+          return { ...track, clips: clips.sort((a, b) => a.start - b.start) }
+        }
+        const clips = track.clips.filter((clip) => !wanted.has(clip.id))
+        if (track.id === targetId) {
+          for (const { clip } of selectedEntries) {
+            if (clip.kind !== 'audio') throw new Error('Choose a matching track.')
+            clips.push(clip)
+          }
+        }
+        return { ...track, clips: clips.sort((a, b) => a.start - b.start) }
+      })
+      const destination = next.find((track) => track.id === targetId)
+      if (!destination || destination.clips.some((clip, index, clips) =>
+        index > 0 && clips[index - 1].start + clips[index - 1].duration > clip.start + 1e-8)) {
+        throw new Error('Clips cannot overlap on the destination track.')
+      }
+      commit(next)
+      setSelectedTrackId(targetId)
+      setPage(Math.floor(next.findIndex((track) => track.id === targetId) / TRACKS_PER_PAGE))
+      setMessage('Selected clips moved to the track.')
     } catch (error) { setMessage(messageOf(error)) }
   }
 
@@ -545,7 +663,7 @@ function Studio() {
           event.target instanceof HTMLSelectElement) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && selectedClip) { event.preventDefault(); copySelection(false) }
       else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'x' && selectedClip) { event.preventDefault(); removeSelection(false, true) }
-      else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v' && clipboard) { event.preventDefault(); pasteClip() }
+      else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v' && hasClipboard) { event.preventDefault(); pasteClip() }
       else if ((event.key === 'Delete' || event.key === 'Backspace') && selectedClip) { event.preventDefault(); removeSelection(false) }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -556,7 +674,7 @@ function Studio() {
     <header className="topbar">
       <div className="brand"><span className="brand-mark">F</span><strong>flipframe</strong><span className="badge">STUDIO</span></div>
       <span className="privacy">Your files stay on your device</span>
-      <button className="mobile-inspector" type="button" onClick={() => setInspectorOpen(true)}>Inspector</button>
+      <button className="mobile-inspector" type="button" onClick={() => { setMultiSelecting(false); setInspectorOpen(true) }}>Inspector</button>
     </header>
     <div className="workspace">
       <section className="main-workspace" aria-label="Editing workspace">
@@ -577,7 +695,7 @@ function Studio() {
                 {zoomLevels.map((zoom) => <option key={zoom} value={zoom}>{zoom / 80}×</option>)}
               </select></label>
               <button type="button" disabled={busy || loading || draftDirty || !selectedClip} onClick={() => copySelection(false)}>Copy clip</button>
-              <button type="button" disabled={busy || loading || draftDirty || !clipboard || !selectedTrack} onClick={pasteClip}>Paste clip</button>
+              <button type="button" disabled={busy || loading || draftDirty || !hasClipboard || (!groupClipboard && !selectedTrack)} onClick={pasteClip}>Paste clip</button>
               <button type="button" disabled={busy || loading || draftDirty || !selectedClip} onClick={() => removeSelection(false)}>Delete clip</button>
             </div>
           </div>
@@ -587,19 +705,35 @@ function Studio() {
                 <span key={index} style={{ left: 130 + index * tickStep * pixelsPerSecond }}>{index * tickStep}s</span>)}</div>
               {tracks.slice(page * TRACKS_PER_PAGE, (page + 1) * TRACKS_PER_PAGE).map((track) =>
                 <div key={track.id} className={`track-row ${selectedTrackId === track.id ? 'track-selected' : ''}`}>
-                  <button type="button" className="track-name" onClick={() => select(track.id, null)} aria-label={`Select track ${track.name}`}>
+                  <button type="button" className="track-name" onClick={() => { if (!multiSelecting) select(track.id, null) }} aria-label={`Select track ${track.name}`}>
                     <span>{track.kind === 'video' ? '▣' : '♫'}</span><strong>{track.name}</strong><small>{track.kind}</small>
                   </button>
-                  <div className={`track-lane ${track.kind}`} style={{ backgroundSize: `${pixelsPerSecond}px 100%` }} onClick={() => select(track.id, null)}>
-                    {track.clips.map((clip) => <div key={clip.id} className={`timeline-clip ${selectedClipId === clip.id ? 'selected' : ''}`}
+                  <div className={`track-lane ${track.kind}`} style={{ backgroundSize: `${pixelsPerSecond}px 100%` }} onClick={() => { if (!multiSelecting) select(track.id, null) }}>
+                    {track.clips.map((clip) => <div key={clip.id} className={`timeline-clip ${selectedClipIds.includes(clip.id) ? 'selected' : ''}`}
                       style={{ left: clip.start * pixelsPerSecond, width: clip.duration * pixelsPerSecond }}>
-                      <button type="button" className="clip-select" aria-label={`Select clip ${clip.file.name}`}
-                        onClick={(event) => { event.stopPropagation(); select(track.id, clip.id) }}>
+                      <button type="button" className="clip-select" aria-label={`Select clip ${clip.file.name}`} aria-pressed={selectedClipIds.includes(clip.id)}
+                        onPointerDown={(event) => startLongPress(event, track.id, clip.id)}
+                        onPointerMove={(event) => {
+                          const press = longPressRef.current
+                          if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelLongPress()
+                        }}
+                        onPointerUp={cancelLongPress} onPointerCancel={() => { cancelLongPress(); suppressClickRef.current = null }}
+                        onContextMenu={(event) => event.preventDefault()}
+                        onClick={(event) => {
+                          event.stopPropagation()
+                          if (suppressClickRef.current === clip.id) { suppressClickRef.current = null; return }
+                          suppressClickRef.current = null
+                          if (multiSelecting || event.shiftKey || event.ctrlKey || event.metaKey) {
+                            toggleClip(track.id, clip.id)
+                            if (!multiSelecting) setInspectorOpen(true)
+                          } else select(track.id, clip.id)
+                        }}>
                         {clip.kind !== 'audio' && <ClipThumbnail clip={clip} />}
                         <span className="clip-kind">{clip.kind === 'audio' ? '♫' : clip.kind === 'image' ? '▧' : '▶'}</span>
                         <strong>{clip.file.name}</strong><small>{clip.duration.toFixed(2)}s</small>
                       </button>
                       <button type="button" className="clip-resize" aria-label={`Resize clip ${clip.file.name}`}
+                        disabled={isGroup || multiSelecting}
                         onPointerDown={(event) => onResizeStart(event, track, clip)} onPointerMove={onResizeMove}
                         onPointerUp={() => { dragRef.current = null }} onPointerCancel={() => { dragRef.current = null }}
                         onKeyDown={(event) => {
@@ -617,6 +751,10 @@ function Studio() {
             <div className="track-add">
               <button type="button" disabled={busy || loading || draftDirty} onClick={() => addTrack('video')}>+ Video track</button>
               <button type="button" disabled={busy || loading || draftDirty} onClick={() => addTrack('audio')}>+ Audio track</button>
+              <button type="button" disabled={busy || loading || draftDirty} onClick={() => {
+                if (multiSelecting) { setMultiSelecting(false); if (selectedClipIds.length) setInspectorOpen(true) }
+                else { setMultiSelecting(true); setInspectorOpen(false) }
+              }}>{multiSelecting ? selectedClipIds.length ? `Edit ${selectedClipIds.length} selected` : 'Done selecting' : 'Select multiple'}</button>
             </div>
             <div className="track-pages">
               <button type="button" aria-label="Previous tracks" disabled={page === 0} onClick={() => setPage(page - 1)}>↑</button>
@@ -666,7 +804,7 @@ function Studio() {
                 setMessage('Applied stop-motion timing to all images.')
               }}>Apply to all images</button>
           </section>
-          {selectedTrack && <section className="inspector-section">
+          {selectedTrack && !isGroup && <section className="inspector-section">
             <div className="section-title"><h3>{selectedTrack.name}</h3><span>{selectedTrack.kind} track</span></div>
             <p className="hint">{selectedTrack.kind === 'video' ? 'Tracks higher in the list appear on top.' : 'Audio tracks play simultaneously.'}</p>
             {selectedTrack.kind === 'video' ? <>
@@ -687,7 +825,11 @@ function Studio() {
                 select(next[0].id, null)
               }}>Delete track</button>
           </section>}
-          {selectedClip && selectedTrack && draft && <section className="inspector-section">
+          {isGroup && <GroupEditor key={selectedEntries.map(({ trackId, clip }) => `${trackId}:${clip.id}`).join('|')} tracks={tracks} entries={selectedEntries} frame={frame}
+            dirty={draftDirty} hasClipboard={hasClipboard} onDirty={setDraftDirty}
+            onSave={(next) => { commit(next); setMessage('Segment changes saved.') }}
+            onCopy={copyGroupRange} onRemove={removeGroupRange} onPaste={pasteClip} onMove={moveGroupToTrack} onError={setMessage} />}
+          {!isGroup && selectedClip && selectedTrack && draft && <section className="inspector-section">
             <div className="section-title"><h3>Segment editor</h3><span>{selectedClip.kind}</span></div>
             <strong className="clip-filename">{selectedClip.file.name}</strong>
             {selectedClip.kind === 'audio' ? <SourcePreview clip={selectedClip} />
@@ -746,7 +888,7 @@ function Studio() {
               <div className="edit-buttons"><button type="button" disabled={draftDirty} onClick={() => copySelection(true)}>Copy selection</button>
                 <button type="button" disabled={draftDirty} onClick={() => removeSelection(true, true)}>Cut selection</button>
                 <button type="button" disabled={draftDirty} onClick={() => removeSelection(true)}>Delete selection</button>
-                <button type="button" disabled={draftDirty || !clipboard} onClick={pasteClip}>Paste selection</button></div>
+                <button type="button" disabled={draftDirty || !hasClipboard} onClick={pasteClip}>Paste selection</button></div>
               <p className="hint">Paste inserts after the selected clip and shifts later clips on that track.</p>
             </div>
             <div className="edit-buttons"><button type="button" disabled={draftDirty} onClick={() => moveClip(-1)}>Move earlier</button>

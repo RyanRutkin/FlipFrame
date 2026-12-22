@@ -84,3 +84,6 @@
   microphone permission separately; the resulting video and audio are imported
   as independent tracks. The automated test uses simulated devices and does not
   replace testing on a physical phone.
+- Group edits are validated before applying any track changes. Group range
+  actions use the clips' common project-time overlap; group paste preserves
+  timing on the original tracks and reports missing tracks or collisions.

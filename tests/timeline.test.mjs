@@ -3,6 +3,60 @@ import assert from 'node:assert/strict'
 import { cropPixels } from '../src/timeline.ts'
 import { deleteRange, exportDimensions, frameBoundary, projectDuration, resizeClip, sliceClip } from '../src/project.ts'
 import { applySegmentDraft, draftFromClip, updateDraft } from '../src/segmentDraft.ts'
+import { applyGroupDrafts, copyGroup, deleteGroup, groupOverlap, pasteGroup } from '../src/groupEdit.ts'
+
+test('group edits preserve start offsets and validate all tracks atomically', () => {
+  const image = (id, start) => ({ id, kind: 'image', file: {}, start, duration: 2, width: 100, height: 100, crop: { x: 0, y: 0, width: 100, height: 100 } })
+  const video = { ...image('v', 1), kind: 'video', sourceStart: 0, sourceEnd: 2, sourceDuration: 2, speed: 1 }
+  const audio = { id: 'a', kind: 'audio', file: {}, start: 1.25, duration: 2, sourceStart: 0, sourceEnd: 2, sourceDuration: 2, pitch: 0 }
+  const tracks = [
+    { id: 'v-track', kind: 'video', name: 'Video', clips: [video], opacity: 1, scale: 1, x: 0, y: 0 },
+    { id: 'a-track', kind: 'audio', name: 'Audio', clips: [audio], volume: 1 },
+  ]
+  const drafts = [video, audio].map((clip) => {
+    let draft = updateDraft(draftFromClip(clip), clip, 'speed', '0.5')
+    draft = { ...draft, start: String(clip.start + 1) }
+    return { id: clip.id, draft }
+  })
+  const changed = applyGroupDrafts(tracks, drafts)
+  assert.deepEqual(changed.map((track) => [track.clips[0].start, track.clips[0].duration]), [[2, 4], [2.25, 4]])
+  assert.deepEqual(tracks.map((track) => track.clips[0].start), [1, 1.25])
+  drafts[1].draft.pitch = '99'
+  assert.throws(() => applyGroupDrafts(tracks, drafts), /pitch/i)
+  assert.deepEqual(tracks.map((track) => track.clips[0].duration), [2, 2])
+})
+
+test('group ranges use common project time and preserve tracks when copied and pasted', () => {
+  const video = { id: 'v', kind: 'video', file: {}, start: 1, duration: 3, sourceStart: 0, sourceEnd: 3, sourceDuration: 3, speed: 1, width: 100, height: 100, crop: { x: 0, y: 0, width: 100, height: 100 } }
+  const audio = { id: 'a', kind: 'audio', file: {}, start: 2, duration: 3, sourceStart: 0, sourceEnd: 3, sourceDuration: 3, pitch: 0 }
+  const tracks = [
+    { id: 'v-track', kind: 'video', name: 'Video', clips: [video], opacity: 1, scale: 1, x: 0, y: 0 },
+    { id: 'a-track', kind: 'audio', name: 'Audio', clips: [audio], volume: 1 },
+  ]
+  const ids = ['v', 'a']
+  assert.deepEqual(groupOverlap([video, audio]), { start: 2, end: 4 })
+  assert.equal(groupOverlap([video, { ...audio, start: 5 }]), null)
+  const copied = copyGroup(tracks, ids, { start: 2.5, end: 3.5 })
+  assert.deepEqual(copied.items.map(({ clip }) => clip.sourceStart), [1.5, 0.5])
+  assert.throws(() => copyGroup(tracks, ids, { start: 1.5, end: 3 }), /overlap/i)
+  const deleted = deleteGroup(tracks, ids, { start: 2.5, end: 3.5 })
+  assert.deepEqual(deleted.map((track) => track.clips.map((clip) => clip.duration)), [[1.5, 0.5], [0.5, 1.5]])
+  const pasted = pasteGroup(tracks, copied, 5)
+  assert.deepEqual(pasted.map((track) => track.clips.at(-1).start), [5, 5])
+  assert.throws(() => pasteGroup(tracks.slice(0, 1), copied, 5), /track no longer exists/i)
+  assert.throws(() => pasteGroup(tracks, copied, 2.5), /boundary/i)
+})
+
+test('group duration changes ripple later unselected clips but reject overlaps', () => {
+  const clip = (id, start) => ({ id, kind: 'image', file: {}, start, duration: 1, width: 100, height: 100, crop: { x: 0, y: 0, width: 100, height: 100 } })
+  const a = clip('a', 0); const b = clip('b', 3); const tail = clip('tail', 4)
+  const track = { id: 'v', kind: 'video', name: 'Video', clips: [a, b, tail], opacity: 1, scale: 1, x: 0, y: 0 }
+  const drafts = [a, b].map((item) => ({ id: item.id, draft: updateDraft(draftFromClip(item), item, 'duration', '2') }))
+  const changed = applyGroupDrafts([track], drafts)
+  assert.deepEqual(changed[0].clips.map(({ start, duration }) => [start, duration]), [[0, 2], [3, 2], [5, 1]])
+  drafts[0].draft.duration = '4'
+  assert.throws(() => applyGroupDrafts([track], drafts), /overlap/i)
+})
 
 test('export dimensions follow the largest source and the selected orientation', () => {
   const clip = (width, height) => ({ width, height })

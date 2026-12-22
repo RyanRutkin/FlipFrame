@@ -24,19 +24,30 @@ upload or processing server.
    segment adjustments are independent of track-wide size and position.
    Video and audio clips are independent after import: edits do not keep them
    synchronized automatically.
-4. Copy, paste, and delete whole clips with the timeline buttons. In the segment
+4. To edit multiple clips, Shift-click them on desktop. On mobile, long-press a
+   clip, tap additional clips, and choose **Edit selected**; the **Select
+   multiple** button provides an alternative. The group editor shows only
+   properties shared by every selected clip. Mixed values are left blank until
+   changed. Group start moves clips together without changing their relative
+   positions; shared values apply to each clip. A visual group preview shows
+   the first visual clip in track order.
+5. Copy, paste, and delete whole clips with the timeline buttons. In the segment
    editor, drag the selection handles or enter times to copy, cut, or delete a
-   range. Paste inserts after the selected clip and shifts later clips on that
-   track. The inspector can also move a clip to a different matching track;
-   clips on the same track cannot overlap.
-5. For stop motion, capture camera frames or add images, set frames per second,
+   range. For a group, range edits use the same project-time interval within
+   the common overlap of every selected clip. Group pastes return to their
+   original tracks, preserve their relative timing, and insert after the last
+   selected clip (or at the project end if nothing is selected). Later clips
+   on affected tracks shift to make room. Single-clip paste inserts after the
+   selected clip. The inspector can also move clips to a matching track; clips
+   on the same track cannot overlap.
+6. For stop motion, capture camera frames or add images, set frames per second,
    and use **Apply to all images**. Camera frames use that rate automatically.
    Alternatively, record video with microphone audio, or record silent video,
    using the camera controls.
    Use the timeline zoom for short clips and the arrow buttons to page through
    tracks. The inspector scrolls independently; close it to see the timeline
    on a phone.
-6. The first visual source selects landscape or portrait; change it at any time
+7. The first visual source selects landscape or portrait; change it at any time
    with **Format**. Output dimensions come from the visual source on the timeline
    with the most pixels, swapping width and height to match the chosen format.
    Odd dimensions are rounded up to even values for H.264. Content is fitted

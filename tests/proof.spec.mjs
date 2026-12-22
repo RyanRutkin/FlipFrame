@@ -1,5 +1,164 @@
 import { expect, test } from '@playwright/test'
 
+async function addSyncedVideo(page, includeSecond = false) {
+  await page.evaluate(async (includeSecond) => {
+    const m = await import('/node_modules/.vite/deps/mediabunny.js')
+    const canvas = document.createElement('canvas')
+    canvas.width = 64; canvas.height = 64
+    canvas.getContext('2d').fillStyle = '#ff0000'
+    canvas.getContext('2d').fillRect(0, 0, 64, 64)
+    const target = new m.BufferTarget()
+    const output = new m.Output({ format: new m.Mp4OutputFormat(), target })
+    const video = new m.CanvasSource(canvas, { codec: 'avc', quality: new m.Quality('medium') })
+    const audio = new m.AudioBufferSource({ codec: 'aac', quality: new m.Quality({ bitrate: 128000 }) })
+    output.addVideoTrack(video, { frameRate: 30 }); output.addAudioTrack(audio)
+    await output.start()
+    const sound = new AudioBuffer({ length: 96000, numberOfChannels: 1, sampleRate: 48000 })
+    sound.getChannelData(0).fill(0.1)
+    await Promise.all([
+      (async () => { for (let i = 0; i < 60; i++) await video.add(i / 30, 1 / 30); video.close() })(),
+      (async () => { await audio.add(sound); audio.close() })(),
+    ])
+    await output.finalize()
+    const data = new DataTransfer()
+    data.items.add(new File([target.buffer], 'synced.mp4', { type: 'video/mp4' }))
+    if (includeSecond) data.items.add(new File([target.buffer], 'second-synced.mp4', { type: 'video/mp4' }))
+    const input = document.querySelector('input[aria-label="Add videos or photos"]')
+    input.files = data.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  }, includeSecond)
+}
+
+test('shift-selects audio and video for synchronized speed and range edits', async ({ page }) => {
+  await page.goto('/')
+  await addSyncedVideo(page)
+  const videoTrack = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Video 1' }) })
+  const audioTrack = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Audio 1' }) })
+  const video = videoTrack.getByRole('button', { name: 'Select clip synced.mp4' })
+  const audio = audioTrack.getByRole('button', { name: 'Select clip synced.mp4' })
+  await video.click()
+  await audio.click({ modifiers: ['Shift'] })
+  await expect(page.getByText('2 segments selected')).toBeVisible()
+  await expect(page.getByLabel('Pitch (semitones)')).toHaveCount(0)
+  const positions = async () => Promise.all([video, audio].map((clip) =>
+    clip.locator('..').evaluate((element) => parseFloat(element.style.left))))
+  const before = await positions()
+  await page.getByLabel('Group start (seconds)').fill('1')
+  await page.getByRole('button', { name: 'Save segments' }).click()
+  const after = await positions()
+  expect(after[0] - before[0]).toBeCloseTo(80, 2)
+  expect(after[1] - before[1]).toBeCloseTo(80, 2)
+  await page.getByLabel('Speed (×)').fill('0')
+  await expect(page.getByRole('button', { name: 'Save segments' })).toBeDisabled()
+  await expect(page.getByRole('alert')).toContainText('Speed')
+  await expect(video).toContainText('2.00s')
+  await page.getByLabel('Speed (×)').fill('0.5')
+  await page.getByLabel('Selection start (project seconds)').fill('')
+  await expect(page.getByRole('button', { name: 'Delete selection' })).toBeDisabled()
+  await page.getByRole('button', { name: 'Save segments' }).click()
+  await expect(video).toContainText('4.00s')
+  await expect(audio).toContainText('4.00s')
+  await expect(page.getByRole('button', { name: 'Copy selection' })).toBeEnabled()
+  await page.getByLabel('Selection start (project seconds)').fill('')
+  await expect(page.getByRole('button', { name: 'Delete selection' })).toBeDisabled()
+  await page.getByLabel('Selection start (project seconds)').fill('1.5')
+  await page.getByLabel('Selection end (project seconds)').fill('2.5')
+  await page.getByRole('button', { name: 'Copy selection' }).click()
+  await page.getByRole('button', { name: 'Delete selection' }).click()
+  await expect(videoTrack.getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(2)
+  await expect(audioTrack.getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(2)
+  await page.getByRole('button', { name: 'Paste clip' }).click()
+  await expect(videoTrack.getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(3)
+  await expect(audioTrack.getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(3)
+  await page.getByRole('button', { name: 'Render preview' }).click()
+  await expect(page.getByRole('status')).toContainText('Ready', { timeout: 90000 })
+  const exported = await page.evaluate(async () => {
+    const m = await import('/node_modules/.vite/deps/mediabunny.js')
+    const blob = await (await fetch(document.querySelector('video[aria-label="Rendered preview"]').src)).blob()
+    const input = new m.Input({ formats: m.ALL_FORMATS, source: new m.BlobSource(blob) })
+    try { return { duration: await input.computeDuration(), audio: !!await input.getPrimaryAudioTrack() } }
+    finally { input.dispose() }
+  })
+  expect(exported.audio).toBe(true)
+  expect(exported.duration).toBeGreaterThan(4.9)
+  expect(exported.duration).toBeLessThan(5.1)
+})
+
+test('applies shared framing to multiple visual clips without an overlapping time range', async ({ page }) => {
+  await page.goto('/')
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 100; canvas.height = 100
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+    const data = new DataTransfer()
+    data.items.add(new File([blob], 'one.png', { type: 'image/png' }))
+    data.items.add(new File([blob], 'two.png', { type: 'image/png' }))
+    const input = document.querySelector('input[aria-label="Add videos or photos"]')
+    input.files = data.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+
+  await page.getByRole('button', { name: 'Select clip one.png' }).click()
+  await page.getByRole('button', { name: 'Select clip two.png' }).click({ modifiers: ['Shift'] })
+  await expect(page.getByText(/do not overlap/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Copy selection' })).toBeDisabled()
+  const corner = page.getByRole('button', { name: 'Crop se corner' })
+  await corner.focus()
+  await corner.press('ArrowLeft')
+  await corner.press('ArrowUp')
+  await page.getByRole('button', { name: 'Save segments' }).click()
+  for (const name of ['one.png', 'two.png']) {
+    await page.getByRole('button', { name: `Select clip ${name}` }).click()
+    await expect(page.getByRole('group', { name: `Selected area for ${name}` })).toHaveAttribute('style', /width: 99%/)
+  }
+})
+
+test('applies shared pitch to multiple audio clips', async ({ page }) => {
+  await page.goto('/')
+  await addSyncedVideo(page, true)
+  await page.getByRole('button', { name: '+ Audio track' }).click()
+  const audioTrack = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Audio 1' }) })
+  await audioTrack.getByRole('button', { name: 'Select clip synced.mp4' }).click()
+  await audioTrack.getByRole('button', { name: 'Select clip second-synced.mp4' }).click({ modifiers: ['Shift'] })
+  await page.getByLabel('Pitch (semitones)').fill('-5')
+  await page.getByRole('button', { name: 'Save segments' }).click()
+  for (const name of ['synced.mp4', 'second-synced.mp4']) {
+    await audioTrack.getByRole('button', { name: `Select clip ${name}` }).click()
+    await expect(page.getByLabel('Pitch (semitones)')).toHaveValue('-5')
+  }
+  await audioTrack.getByRole('button', { name: 'Select clip synced.mp4' }).click({ modifiers: ['Shift'] })
+  await page.getByLabel('Move clips to track').selectOption({ label: 'Audio 2' })
+  const destination = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Audio 2' }) })
+  await expect(destination.getByRole('button', { name: 'Select clip synced.mp4' })).toBeVisible()
+  await expect(destination.getByRole('button', { name: 'Select clip second-synced.mp4' })).toBeVisible()
+})
+
+test('long-press starts multi-selection on mobile', async ({ browser }) => {
+  const context = await browser.newContext({ baseURL: 'http://127.0.0.1:5174', hasTouch: true, isMobile: true, viewport: { width: 320, height: 812 } })
+  try {
+    const page = await context.newPage()
+    await page.goto('/')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+    await page.getByRole('button', { name: 'Inspector', exact: true }).click()
+    await addSyncedVideo(page)
+    await expect(page.getByRole('status')).toContainText('Added 1 item')
+    await page.getByRole('button', { name: 'Close inspector' }).click()
+    const video = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Video 1' }) })
+      .getByRole('button', { name: 'Select clip synced.mp4' })
+    const audio = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Audio 1' }) })
+      .getByRole('button', { name: 'Select clip synced.mp4' })
+    const box = await video.boundingBox()
+    const cdp = await context.newCDPSession(page)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + 30, y: box.y + box.height / 2 }] })
+    await page.waitForTimeout(650)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await audio.tap()
+    await page.getByRole('button', { name: 'Edit 2 selected' }).click()
+    await expect(page.getByText('2 segments selected')).toBeVisible()
+    await expect(page.getByLabel('Speed (×)')).toBeVisible()
+  } finally { await context.close() }
+})
+
 test('requires media before rendering', async ({ page }) => {
   await page.goto('/')
   await expect(page.getByRole('button', { name: 'Render preview' })).toBeDisabled()
