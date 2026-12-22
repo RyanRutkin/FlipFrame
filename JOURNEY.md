@@ -39,3 +39,25 @@
   four focused Chrome tests, and `npm audit` passed. Chrome used a temporary
   profile under the repository. No dependency vulnerabilities were reported at
   the time of the audit; recheck advisories before publishing.
+
+## Layered editor
+
+- Replaced the sequence layout with independent visual and audio tracks, a dark
+  timeline, segment inspector, and fixed export controls. Track paging avoids
+  vertical scrolling in the main workspace; timeline zoom makes stop-motion
+  frames easier to select.
+- The SoundTouchJS worklet's `processOffline` introduced leading silence in a
+  focused stretch test. Switched to the unmodified SoundTouchJS core's
+  documented buffered API, processing ahead and flushing its tail. Tests check
+  the beginning, end, short clips, duration, and pitch; do not assume an
+  offline audio API automatically compensates for streaming latency.
+- Video AAC tracks can extend slightly beyond the visual stream because of
+  encoder padding. Initial audio imports are limited to the visual source's
+  time range so adjacent video clips do not unexpectedly create extra tracks.
+  The resulting audio clips are independent and can subsequently be edited.
+- Stop the temporary Vite process as well as its wrapper before running
+  Playwright: on Windows the wrapper left its child alive and Vite's project
+  lock blocked the test server.
+- Audio clip processing now holds decoded and processed clips in memory, unlike
+  the original chunk-only audio mixer. This is a deliberate current limitation;
+  streaming processing and real-device testing remain future work.
