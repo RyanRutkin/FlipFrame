@@ -26,10 +26,31 @@ export async function inspectMedia(file: File, imageDuration: number): Promise<M
   } finally { input.dispose() }
 }
 
-export async function inspectMusic(file: File): Promise<void> {
+export async function inspectMusic(file: File): Promise<{ duration: number; offset: number }> {
   const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) })
   try {
     const track = await input.getPrimaryAudioTrack()
     if (!track || !await track.canDecode()) throw new Error(`${file.name}: audio format or codec is not supported.`)
+    const first = await track.getFirstTimestamp()
+    const duration = await track.computeDuration() - first
+    if (!Number.isFinite(duration) || duration < 1 / 30) throw new Error(`${file.name}: audio is too short.`)
+    const video = await input.getPrimaryVideoTrack()
+    const videoStart = video ? await video.getFirstTimestamp() : first
+    return { duration, offset: first - videoStart }
+  } finally { input.dispose() }
+}
+
+export async function inspectVideoAudio(file: File): Promise<{ duration: number; offset: number } | null> {
+  const input = new Input({ formats: ALL_FORMATS, source: new BlobSource(file) })
+  try {
+    const audio = await input.getPrimaryAudioTrack()
+    if (!audio) return null
+    if (!await audio.canDecode()) throw new Error(`${file.name}: audio codec is not supported.`)
+    const first = await audio.getFirstTimestamp()
+    const video = await input.getPrimaryVideoTrack()
+    if (!video) throw new Error(`${file.name}: video is unavailable.`)
+    const duration = await audio.computeDuration() - first
+    if (!Number.isFinite(duration) || duration < 1 / 30) throw new Error(`${file.name}: audio is too short.`)
+    return { duration, offset: first - await video.getFirstTimestamp() }
   } finally { input.dispose() }
 }

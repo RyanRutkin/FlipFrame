@@ -6,22 +6,47 @@ upload or processing server.
 
 ## Use
 
-1. Add videos and/or photos. Reorder or remove items with the sequence controls.
-2. Set video trim times and image durations. Adjust the crop percentages; the
-   source preview shows the selected rectangle.
-3. Optionally add music and adjust source and music volumes. Music starts at
-   the beginning, stops at the end, and does not loop. When both clip audio
-   and music are present, both are attenuated to reduce clipping.
-4. For stop motion, capture camera frames or add images, set frames per second,
+1. Open the **Inspector** on mobile, then add video, photos, or audio. New media
+   is appended to the selected matching track. Audio from a video is imported
+   as a separate audio clip, initially aligned with the video's visible range.
+2. Add video and audio tracks below the timeline. Tracks play simultaneously;
+   higher video tracks appear in front. Select a track to change its opacity,
+   size, position, or volume, or to change its ordering.
+3. Select a clip for its segment editor. Drag its right edge to resize it and
+   ripple later clips on that track. Images hold for the chosen duration;
+   videos reveal available source footage and then freeze their final frame.
+   Audio stretches without intentionally changing its pitch. The inspector
+   provides numeric timing, source range, crop, speed, and pitch controls.
+   Video and audio clips are independent after import: edits do not keep them
+   synchronized automatically.
+4. Copy, paste, and delete whole clips with the timeline buttons. In the segment
+   editor, drag the selection handles or enter times to copy, cut, or delete a
+   range. Paste inserts after the selected clip and shifts later clips on that
+   track. The inspector can also move a clip to a different matching track;
+   clips on the same track cannot overlap.
+5. For stop motion, capture camera frames or add images, set frames per second,
    and use **Apply to all images**. Camera frames use that rate automatically.
-5. Choose a landscape or portrait output, select **Render preview**, then play
-   or download the resulting MP4. **Cancel render** stops an ongoing render.
+   Use the timeline zoom for short clips and the arrow buttons to page through
+   tracks. The inspector scrolls independently; close it to see the timeline
+   on a phone.
+6. Choose landscape (1280 × 720) or portrait (720 × 1280), select **Render
+   preview**, then play or download the resulting MP4. **Cancel render** stops
+   an ongoing render as soon as the current processing step finishes.
 
 The preview is rendered using the same pipeline as the download, so it takes
-time to prepare. The project is kept in memory and is lost on refresh. The
-finished file is also buffered in memory; large projects can exhaust memory or
-take a long time, particularly on mobile devices. Save your exported video
-before closing the page.
+time to prepare. Inspector previews show the original source, not the finished
+effects. The project is kept in memory and is lost on refresh. Audio clips,
+their processed copies, and the finished MP4 are buffered in memory; large or
+heavily stretched projects can exhaust memory or take a long time, particularly
+on mobile devices. Save your exported video before closing the page.
+
+The export ends when the last track ends. If audio continues after the visual
+tracks, the last composite frame is held. When audio clips overlap, the mix is
+attenuated by a fixed project-wide amount to reduce clipping. Audio stretch and
+pitch shifting are approximate and can introduce artifacts, especially at
+extreme settings or on short clips. Supported speeds are 0.1×–8× and pitch
+shifts are −24–24 semitones; some extreme combinations cannot be processed and
+are reported at render time.
 
 ## Browser requirements
 
@@ -67,11 +92,9 @@ before public deployment.
 
 ## Third-party media libraries
 
-[Mediabunny](https://github.com/Vanilagy/mediabunny) and its AAC encoder
-extension are MPL-2.0. The optional encoder includes an FFmpeg WebAssembly
-build; its package includes LGPL-2.1-or-later notices under
-`node_modules\@mediabunny\aac-encoder\licenses\ffmpeg`. The deployed
-third-party notices include the license texts, source, and build provenance.
-Review the applicable distribution obligations before release. The libraries
-are used unmodified. Update the notices and copied license files when upgrading
-either media package.
+[Mediabunny](https://github.com/Vanilagy/mediabunny), its AAC encoder extension,
+and [SoundTouchJS core](https://github.com/cutterbl/SoundTouchJS) are MPL-2.0.
+The optional encoder includes an FFmpeg WebAssembly build with
+LGPL-2.1-or-later notices. The unmodified libraries' notices are included in
+`public\third-party-notices.html`. Review applicable source availability,
+distribution, and codec obligations before release.

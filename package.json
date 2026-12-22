@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@mediabunny/aac-encoder": "^1.66.8",
+    "@soundtouchjs/core": "^2.1.1",
     "mediabunny": "^1.66.8",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
