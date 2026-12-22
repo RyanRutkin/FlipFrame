@@ -306,7 +306,9 @@ function App() {
           </section>
         </aside>
       </div>
-      <footer>Made for little stories and big ideas. <span>No uploads. Just you and your frames.</span></footer>
+      <footer>Made for little stories and big ideas. <span>No uploads. Just you and your frames.</span>
+        <a href={`${import.meta.env.BASE_URL}third-party-notices.html`}>Third-party notices</a>
+      </footer>
     </main>
   )
 }

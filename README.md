@@ -57,15 +57,21 @@ Browser tests use Playwright Chromium. Install its browser with
 existing Chrome executable. The tests generate synthetic media and use a fake
 camera; they do not verify a physical camera.
 
-`npm run build` creates static files in `dist`. Host them at the site root over
-HTTPS with a static host; no application server is necessary. Confirm the
-third-party licensing requirements below before a public deployment.
+`npm run build` creates static files in `dist`; no application server is
+necessary. The GitHub Actions workflow deploys pushes to `mvp` to GitHub Pages
+using the site's configured base path. It can also be started manually from the
+Actions tab. Set the repository's Pages source to **GitHub Actions**. The
+expected URL is `https://ryanrutkin.github.io/FlipFrame/`, unless a custom
+domain is configured. Confirm the third-party licensing requirements below
+before public deployment.
 
 ## Third-party media libraries
 
 [Mediabunny](https://github.com/Vanilagy/mediabunny) and its AAC encoder
 extension are MPL-2.0. The optional encoder includes an FFmpeg WebAssembly
 build; its package includes LGPL-2.1-or-later notices under
-`node_modules\@mediabunny\aac-encoder\licenses\ffmpeg`. Review the applicable
-notices, source availability, and distribution obligations before release.
-The libraries are used unmodified.
+`node_modules\@mediabunny\aac-encoder\licenses\ffmpeg`. The deployed
+third-party notices include the license texts, source, and build provenance.
+Review the applicable distribution obligations before release. The libraries
+are used unmodified. Update the notices and copied license files when upgrading
+either media package.

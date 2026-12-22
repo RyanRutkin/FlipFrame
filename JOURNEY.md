@@ -39,3 +39,12 @@
   four focused Chrome tests, and `npm audit` passed. Chrome used a temporary
   profile under the repository. No dependency vulnerabilities were reported at
   the time of the audit; recheck advisories before publishing.
+
+## GitHub Pages
+
+- Pages project sites use a repository subpath; a normal Vite build initially
+  referenced root-level assets. Build with the base path reported by
+  `configure-pages` and verify the resulting HTML and assets before deploying.
+- Include the unmodified media-library license texts and source provenance in
+  the published static files. Review distribution obligations and refresh the
+  notices when upgrading those libraries.
