@@ -61,3 +61,12 @@
 - Audio clip processing now holds decoded and processed clips in memory, unlike
   the original chunk-only audio mixer. This is a deliberate current limitation;
   streaming processing and real-device testing remain future work.
+
+## GitHub Pages
+
+- Pages project sites use a repository subpath; a normal Vite build initially
+  referenced root-level assets. Build with the base path reported by
+  `configure-pages` and verify the resulting HTML and assets before deploying.
+- Include the unmodified media-library license texts and source provenance in
+  the published static files. Review distribution obligations and refresh the
+  notices when upgrading those libraries.
