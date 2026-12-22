@@ -213,7 +213,7 @@ function Studio() {
     resize(drag.trackId, drag.clipId, drag.duration + (event.clientX - drag.x) / pixelsPerSecond)
   }
 
-  async function addVisuals(files: File[], imageDuration = 3, targetId = selectedTrackId) {
+  async function addVisuals(files: File[], imageDuration = 3, targetId = selectedTrackId, separateAudioTrack = false) {
     if (!files.length) return
     setPending((count) => count + 1)
     const errors: string[] = []
@@ -242,12 +242,18 @@ function Studio() {
             if (audioDuration < 1 / FPS) throw new Error(`${file.name}: audio is too short to place on the timeline.`)
             const sound: AudioClip = { id: crypto.randomUUID(), kind: 'audio', file, start: audioStart,
               duration: audioDuration, sourceStart, sourceEnd, sourceDuration: audio.duration, pitch: 0 }
-            let audioTrack = next.find((track): track is AudioTrack => track.kind === 'audio' &&
+            let audioTrack = separateAudioTrack ? undefined : next.find((track): track is AudioTrack => track.kind === 'audio' &&
               track.clips.every((other) => other.start + other.duration <= audioStart + 1e-8 ||
                 other.start >= audioStart + audioDuration - 1e-8))
             if (!audioTrack) {
-              audioTrack = newTrack('audio', next) as AudioTrack
-              next = [...next, audioTrack]
+              const created = newTrack('audio', next)
+              if (created.kind !== 'audio') throw new Error('Could not create an audio track.')
+              audioTrack = created
+              if (separateAudioTrack) {
+                const index = next.findIndex((track) => track.kind === 'audio')
+                next = [...next]
+                next.splice(index < 0 ? next.length : index, 0, audioTrack)
+              } else next = [...next, audioTrack]
             }
             const targetAudioId = audioTrack.id
             next = next.map((track) => track.id === targetAudioId && track.kind === 'audio'
@@ -381,7 +387,7 @@ function Studio() {
         if (!chunks.length || !mime.startsWith('video/')) { setMessage('The camera did not produce a video.'); return }
         cameraCount.current++
         const extension = mime === 'video/mp4' ? 'mp4' : 'webm'
-        void addVisuals([new File(chunks, `camera-video-${cameraCount.current}.${extension}`, { type: mime })])
+        void addVisuals([new File(chunks, `camera-video-${cameraCount.current}.${extension}`, { type: mime })], 3, selectedTrackId, withAudio)
       }
       recorder.start()
       setRecording(true)
@@ -397,10 +403,8 @@ function Studio() {
   function addTrack(kind: 'video' | 'audio') {
     const next = [...tracksRef.current]
     const track = newTrack(kind, next)
-    if (kind === 'video') {
-      const index = next.findIndex((item) => item.kind === 'audio')
-      next.splice(index < 0 ? next.length : index, 0, track)
-    } else next.push(track)
+    if (kind === 'video') next.unshift(track)
+    else next.push(track)
     commit(next)
     select(track.id, null)
   }
@@ -514,6 +518,7 @@ function Studio() {
 
   async function render() {
     if (!visualCount) return
+    stopCamera()
     setBusy(true); setResult(null); setProgress(0)
     const controller = new AbortController()
     abortRef.current = controller
