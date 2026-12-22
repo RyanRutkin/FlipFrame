@@ -2,7 +2,7 @@ import { FPS } from './timeline.ts'
 import type { Crop } from './timeline.ts'
 
 type ClipBase = { id: string; file: File; start: number; duration: number }
-type VisualBase = ClipBase & { width: number; height: number; crop: Crop }
+type VisualBase = ClipBase & { width: number; height: number; crop: Crop; scale?: number; x?: number; y?: number }
 export type ImageClip = VisualBase & { kind: 'image' }
 export type VideoClip = VisualBase & {
   kind: 'video'
@@ -16,6 +16,7 @@ export type AudioClip = ClipBase & {
   kind: 'audio'
   sourceStart: number
   sourceEnd: number
+  sourceDuration?: number
   pitch: number
 }
 export type Clip = VisualClip | AudioClip
@@ -48,6 +49,18 @@ export function frameBoundary(seconds: number) {
 
 export function projectDuration(tracks: Track[]) {
   return Math.max(0, ...tracks.flatMap((track) => track.clips.map((clip) => clip.start + clip.duration)))
+}
+
+export function exportDimensions(tracks: Track[], orientation: 'landscape' | 'portrait') {
+  const visuals = tracks.flatMap((track) => track.kind === 'video' ? track.clips : [])
+  if (!visuals.length) throw new Error('Add at least one video or image.')
+  const largest = visuals.reduce((a, b) => b.width * b.height > a.width * a.height ? b : a)
+  const long = Math.max(largest.width, largest.height)
+  const short = Math.min(largest.width, largest.height)
+  const even = (value: number) => Math.ceil(value / 2) * 2
+  return orientation === 'landscape'
+    ? { width: even(long), height: even(short) }
+    : { width: even(short), height: even(long) }
 }
 
 function validateRange(clip: Clip, from: number, to: number) {

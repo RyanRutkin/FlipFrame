@@ -5,6 +5,187 @@ test('requires media before rendering', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Render preview' })).toBeDisabled()
 })
 
+test('segment edits remain a validated draft until saved', async ({ page }) => {
+  await page.goto('/')
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 64; canvas.height = 64
+    const m = await import('/node_modules/.vite/deps/mediabunny.js')
+    const target = new m.BufferTarget()
+    const output = new m.Output({ format: new m.Mp4OutputFormat(), target })
+    const video = new m.CanvasSource(canvas, { codec: 'avc', quality: new m.Quality('medium') })
+    output.addVideoTrack(video, { frameRate: 30 })
+    await output.start()
+    for (let i = 0; i < 30; i++) await video.add(i / 30, 1 / 30)
+    video.close(); await output.finalize()
+    const data = new DataTransfer()
+    data.items.add(new File([target.buffer], 'draft.mp4', { type: 'video/mp4' }))
+    const input = document.querySelector('input[aria-label="Add videos or photos"]')
+    input.files = data.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await page.getByRole('button', { name: 'Select clip draft.mp4' }).click()
+  const speed = page.getByLabel('Speed (×)')
+  await speed.fill('')
+  await expect(speed).toHaveValue('')
+  await expect(page.getByRole('button', { name: 'Save segment' })).toBeDisabled()
+  await expect(page.getByText(/speed.*0.1.*8/i)).toBeVisible()
+  await speed.fill('0')
+  await expect(page.getByRole('button', { name: 'Save segment' })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Render preview' })).toBeDisabled()
+  await speed.fill('0.5')
+  await expect(page.getByRole('button', { name: 'Save segment' })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Select clip draft.mp4' })).toContainText('1.00s')
+  await page.getByRole('button', { name: 'Select track Audio 1' }).click()
+  await expect(page.getByRole('status')).toContainText('Save or discard')
+  await expect(speed).toHaveValue('0.5')
+  await page.getByRole('button', { name: 'Save segment' }).click()
+  await expect(page.getByRole('button', { name: 'Select clip draft.mp4' })).toContainText('2.00s')
+})
+
+test('mobile inputs and first source orientation', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  await page.goto('/')
+  await page.getByRole('button', { name: 'Inspector', exact: true }).click()
+  expect(parseFloat(await page.getByLabel('Stop-motion frames per second').evaluate((input) => getComputedStyle(input).fontSize))).toBeGreaterThanOrEqual(16)
+  await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    const data = new DataTransfer()
+    for (const [name, width, height] of [['portrait.png', 120, 200], ['wide.png', 400, 200]]) {
+      canvas.width = width; canvas.height = height
+      canvas.getContext('2d').fillStyle = '#ff0000'
+      canvas.getContext('2d').fillRect(0, 0, width, height)
+      data.items.add(new File([await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))], name, { type: 'image/png' }))
+    }
+    const input = document.querySelector('input[aria-label="Add videos or photos"]')
+    input.files = data.files
+    input.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await expect(page.getByRole('button', { name: 'Select clip wide.png' })).toBeVisible()
+  await expect(page.getByLabel('Format')).toHaveValue('portrait')
+  await page.getByRole('button', { name: 'Render preview' }).click()
+  await expect(page.getByRole('status')).toContainText('Ready', { timeout: 90000 })
+  await expect.poll(() => page.getByLabel('Rendered preview').evaluate((video) => [video.videoWidth, video.videoHeight])).toEqual([200, 400])
+  await page.getByLabel('Format').selectOption('landscape')
+  await page.getByRole('button', { name: 'Render preview' }).click()
+  await expect(page.getByRole('status')).toContainText('Ready', { timeout: 90000 })
+  await expect.poll(() => page.getByLabel('Rendered preview').evaluate((video) => [video.videoWidth, video.videoHeight])).toEqual([400, 200])
+  const colors = await page.getByLabel('Rendered preview').evaluate((video) => {
+    const canvas = document.createElement('canvas')
+    canvas.width = video.videoWidth; canvas.height = video.videoHeight
+    const ctx = canvas.getContext('2d')
+    ctx.drawImage(video, 0, 0)
+    return [ctx.getImageData(5, 100, 1, 1).data[0], ctx.getImageData(200, 100, 1, 1).data[0]]
+  })
+  expect(colors[0]).toBeLessThan(30)
+  expect(colors[1]).toBeGreaterThan(180)
+})
+
+test('touch dragging adjusts a segment crop on mobile', async ({ browser }) => {
+  const context = await browser.newContext({ baseURL: 'http://127.0.0.1:5174', hasTouch: true, isMobile: true, viewport: { width: 375, height: 812 } })
+  try {
+    const page = await context.newPage()
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Inspector', exact: true }).click()
+    await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 160; canvas.height = 90
+      const data = new DataTransfer()
+      data.items.add(new File([await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))], 'touch.png', { type: 'image/png' }))
+      const input = document.querySelector('input[aria-label="Add videos or photos"]')
+      input.files = data.files
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await page.getByRole('button', { name: 'Close inspector' }).click()
+    await page.getByRole('button', { name: 'Select clip touch.png' }).click()
+    const stage = page.locator('.source-preview')
+    await stage.scrollIntoViewIfNeeded()
+    const box = await stage.boundingBox()
+    const handle = await page.getByRole('button', { name: 'Crop se corner' }).boundingBox()
+    const x = handle.x + handle.width / 2 - 3
+    const y = handle.y + handle.height / 2 - 3
+    const cdp = await context.newCDPSession(page)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x - box.width / 4, y: y - box.height / 4 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(page.getByRole('group', { name: 'Selected area for touch.png' })).toHaveAttribute('style', /width: 7[0-9]/)
+    await expect(page.getByRole('button', { name: 'Save segment' })).toBeEnabled()
+  } finally { await context.close() }
+})
+
+test('crop, scale and pan alter only the saved segment and its rendered frame', async ({ page }) => {
+    await page.goto('/')
+    await page.evaluate(async () => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 160; canvas.height = 90
+      canvas.getContext('2d').fillStyle = '#ff0000'
+      canvas.getContext('2d').fillRect(0, 0, 160, 90)
+      const data = new DataTransfer()
+      data.items.add(new File([await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))], 'red.png', { type: 'image/png' }))
+      const input = document.querySelector('input[aria-label="Add videos or photos"]')
+      input.files = data.files
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await page.getByRole('button', { name: 'Select clip red.png' }).click()
+    const stage = page.locator('.source-preview')
+    await stage.scrollIntoViewIfNeeded()
+    const box = await stage.boundingBox()
+    const handle = page.getByRole('button', { name: 'Crop se corner' })
+    const corner = await handle.boundingBox()
+    await page.mouse.move(corner.x + corner.width / 2 - 2, corner.y + corner.height / 2 - 2)
+    await page.mouse.down()
+    await page.mouse.move(corner.x + corner.width / 2 - box.width / 4, corner.y + corner.height / 2 - box.height / 4)
+    await page.mouse.up()
+    const selection = page.getByRole('group', { name: 'Selected area for red.png' })
+    await expect(selection).toHaveAttribute('style', /width: 7[0-9]/)
+    await page.getByRole('button', { name: 'Scale mode' }).click()
+    const scaleCorner = await page.getByRole('button', { name: 'Scale se corner' }).boundingBox()
+    await page.mouse.move(scaleCorner.x + scaleCorner.width / 2, scaleCorner.y + scaleCorner.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(scaleCorner.x + scaleCorner.width / 2 - box.width * 0.1, scaleCorner.y + scaleCorner.height / 2 - box.height * 0.1)
+    await page.mouse.up()
+    const before = await selection.boundingBox()
+    await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(before.x + before.width / 2 + box.width * 0.1, before.y + before.height / 2)
+    await page.mouse.up()
+    const after = await selection.boundingBox()
+    expect(after.x).toBeGreaterThan(before.x + box.width * 0.07)
+    await page.getByRole('button', { name: 'Save segment' }).click()
+    await page.getByRole('button', { name: 'Render preview' }).click()
+    await expect(page.getByRole('status')).toContainText('Ready', { timeout: 90000 })
+    const pixels = await page.evaluate(async () => {
+      const m = await import('/node_modules/.vite/deps/mediabunny.js')
+      const blob = await (await fetch(document.querySelector('video[aria-label="Rendered preview"]').src)).blob()
+      const input = new m.Input({ formats: m.ALL_FORMATS, source: new m.BlobSource(blob) })
+      try {
+        const sample = await new m.VideoSampleSink(await input.getPrimaryVideoTrack()).getSample(0)
+        const canvas = document.createElement('canvas')
+        canvas.width = 160; canvas.height = 90
+        const ctx = canvas.getContext('2d')
+        sample.draw(ctx, 0, 0); sample.close()
+        return [[4, 45], [80, 45], [150, 45]].map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data])
+      } finally { input.dispose() }
+    })
+    expect(pixels[0][0]).toBeLessThan(30)
+    expect(pixels[1][0]).toBeGreaterThan(180)
+    expect(pixels[2][0]).toBeLessThan(30)
+  })
+
+test('records video and microphone audio from the simulated camera', async ({ page, context }) => {
+    await context.grantPermissions(['camera', 'microphone'])
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Open camera' }).click()
+    await page.getByRole('button', { name: 'Record video' }).click()
+    await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible()
+    await page.waitForTimeout(1200)
+    await page.getByRole('button', { name: 'Stop recording' }).click()
+    await expect(page.getByRole('status')).toContainText('Added 1 item', { timeout: 30000 })
+    await expect(page.getByRole('button', { name: /Select clip camera-video-1\.(webm|mp4)/ })).toHaveCount(2)
+    await page.getByRole('button', { name: 'Close camera' }).click()
+    await page.getByRole('button', { name: 'Render preview' }).click()
+    await expect(page.getByRole('status')).toContainText('Ready', { timeout: 90000 })
+  })
 test('composites layered tracks and stretches audio without changing pitch', async ({ page }) => {
   await page.goto('/')
   const result = await page.evaluate(async () => {
@@ -57,7 +238,7 @@ test('composites layered tracks and stretches audio without changing pitch', asy
       const ctx = canvas.getContext('2d')
       sample.draw(ctx, 0, 0, 1280, 720); sample.close()
       const center = [...ctx.getImageData(640, 360, 1, 1).data]
-      const edge = [...ctx.getImageData(350, 360, 1, 1).data]
+      const edge = [...ctx.getImageData(100, 360, 1, 1).data]
       const pieces = []
       for await (const part of new m.AudioBufferSink(audioTrack).buffers()) pieces.push(part)
       function strength(start, end, frequency) {
@@ -240,16 +421,24 @@ test('exports trimmed and cropped video, image, source audio, and music as MP4',
   await videoTrack.getByRole('button', { name: 'Select clip first.mp4' }).click()
   await page.getByRole('button', { name: 'Move earlier' }).click()
   await page.getByLabel('Source start (seconds)').fill('0.25')
-  await page.getByLabel('Crop left (%)').fill('10')
-  await page.getByLabel('Crop top (%)').fill('10')
-  await page.getByLabel('Crop width (%)').fill('80')
-  await page.getByLabel('Crop height (%)').fill('80')
-  await expect(page.getByLabel('Crop guide for first.mp4')).toHaveAttribute('style', /left: 10%/)
+  const stage = page.locator('.source-preview')
+  await stage.scrollIntoViewIfNeeded()
+  const stageBox = await stage.boundingBox()
+  for (const [corner, dx, dy] of [['nw', 0.1, 0.1], ['se', -0.1, -0.1]]) {
+    const handle = await page.getByRole('button', { name: `Crop ${corner} corner` }).boundingBox()
+    const x = handle.x + handle.width / 2 + (corner === 'nw' ? 2 : -2)
+    const y = handle.y + handle.height / 2 + (corner === 'nw' ? 2 : -2)
+    await page.mouse.move(x, y); await page.mouse.down()
+    await page.mouse.move(x + stageBox.width * dx, y + stageBox.height * dy); await page.mouse.up()
+  }
+  await page.getByRole('button', { name: 'Save segment' }).click()
   await audioTrack.getByRole('button', { name: 'Select clip first.mp4' }).click({ timeout: 8000 })
   await page.getByRole('button', { name: 'Move earlier' }).click()
   await page.getByLabel('Source start (seconds)').fill('0.25')
+  await page.getByRole('button', { name: 'Save segment' }).click()
   await videoTrack.getByRole('button', { name: 'Select clip still.png' }).click()
   await page.getByLabel('Clip duration (seconds)').fill('1')
+  await page.getByRole('button', { name: 'Save segment' }).click()
   await page.getByRole('button', { name: '+ Audio track' }).click()
   await page.evaluate(() => {
     const data = new DataTransfer()
@@ -296,7 +485,7 @@ test('exports trimmed and cropped video, image, source audio, and music as MP4',
         canvas.width = 1280; canvas.height = 720
         const context = canvas.getContext('2d')
         sample.draw(context, 0, 0, 1280, 720)
-        colors.push([...context.getImageData(10, 360, 1, 1).data].slice(0, 3))
+        colors.push([...context.getImageData(640, 360, 1, 1).data].slice(0, 3))
         sample.close()
       }
       const pieces = []
@@ -332,7 +521,7 @@ test('exports trimmed and cropped video, image, source audio, and music as MP4',
   expect(result.mime).toContain('video/mp4')
   expect(result.duration).toBeGreaterThan(2.9)
   expect(result.duration).toBeLessThan(3.1)
-  expect([result.width, result.height]).toEqual([1280, 720])
+  expect([result.width, result.height]).toEqual([320, 180])
   expect(result.colors[0][0]).toBeGreaterThan(200)
   expect(result.colors[0][1]).toBeLessThan(50)
   expect(result.colors[0][2]).toBeLessThan(50)
@@ -366,6 +555,11 @@ test('captures a frame from a simulated camera', async ({ page, context }) => {
   await expect(page.getByRole('button', { name: 'Select clip camera-frame-1.png' })).toBeVisible()
   await page.getByRole('button', { name: 'Capture frame' }).click()
   await expect(page.getByRole('button', { name: 'Select clip camera-frame-2.png' })).toBeVisible()
+  await page.getByRole('button', { name: 'Record silent video' }).click()
+  await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible()
+  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: 'Stop recording' }).click()
+  await expect(page.getByRole('button', { name: /Select clip camera-video-3\.(webm|mp4)/ })).toHaveCount(1, { timeout: 30000 })
   await page.getByRole('button', { name: 'Close camera' }).click()
   await expect(page.getByRole('button', { name: 'Open camera' })).toBeVisible()
 })
@@ -378,8 +572,8 @@ test('mobile layout renders an image-only portrait and cancels a later render', 
   await page.evaluate(async () => {
     const canvas = document.createElement('canvas')
     canvas.width = 32
-    canvas.height = 32
-    canvas.getContext('2d').fillRect(0, 0, 32, 32)
+    canvas.height = 48
+    canvas.getContext('2d').fillRect(0, 0, 32, 48)
     const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
     const data = new DataTransfer()
     data.items.add(new File([blob], 'photo.png', { type: 'image/png' }))
@@ -390,15 +584,17 @@ test('mobile layout renders an image-only portrait and cancels a later render', 
   await page.getByRole('button', { name: 'Close inspector' }).click()
   await page.getByRole('button', { name: 'Select clip photo.png' }).click()
   await page.getByLabel('Clip duration (seconds)').fill('0.5')
+  await page.getByRole('button', { name: 'Save segment' }).click()
   await page.getByRole('button', { name: 'Close inspector' }).click()
   await page.getByLabel('Format').selectOption('portrait')
   await page.getByRole('button', { name: 'Render preview' }).click()
   await expect(page.getByRole('status')).toContainText('Ready', { timeout: 90000 })
   await expect(page.getByRole('link', { name: 'Download MP4' })).toBeVisible()
   const dimensions = await page.getByLabel('Rendered preview').evaluate((video) => [video.videoWidth, video.videoHeight])
-  expect(dimensions).toEqual([720, 1280])
+  expect(dimensions).toEqual([32, 48])
   await page.getByRole('button', { name: 'Select clip photo.png' }).click()
   await page.getByLabel('Clip duration (seconds)').fill('30')
+  await page.getByRole('button', { name: 'Save segment' }).click()
   await page.getByRole('button', { name: 'Close inspector' }).click()
   await page.getByRole('button', { name: 'Render preview' }).click()
   await page.getByRole('button', { name: 'Cancel render' }).click()

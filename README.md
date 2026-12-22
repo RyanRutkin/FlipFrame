@@ -15,8 +15,12 @@ upload or processing server.
 3. Select a clip for its segment editor. Drag its right edge to resize it and
    ripple later clips on that track. Images hold for the chosen duration;
    videos reveal available source footage and then freeze their final frame.
-   Audio stretches without intentionally changing its pitch. The inspector
-   provides numeric timing, source range, crop, speed, and pitch controls.
+   Audio stretches without intentionally changing its pitch. Edit timing,
+   source range, speed, or pitch in the inspector, then choose **Save segment**.
+   Invalid values must be corrected before saving; **Discard changes** abandons
+   the draft. To crop or scale a visual segment, choose the corresponding icon
+   and drag a preview corner; drag the selected area to position it. These
+   segment adjustments are independent of track-wide size and position.
    Video and audio clips are independent after import: edits do not keep them
    synchronized automatically.
 4. Copy, paste, and delete whole clips with the timeline buttons. In the segment
@@ -26,16 +30,23 @@ upload or processing server.
    clips on the same track cannot overlap.
 5. For stop motion, capture camera frames or add images, set frames per second,
    and use **Apply to all images**. Camera frames use that rate automatically.
+   Alternatively, record video with microphone audio, or record silent video,
+   using the camera controls.
    Use the timeline zoom for short clips and the arrow buttons to page through
    tracks. The inspector scrolls independently; close it to see the timeline
    on a phone.
-6. Choose landscape (1280 × 720) or portrait (720 × 1280), select **Render
-   preview**, then play or download the resulting MP4. **Cancel render** stops
-   an ongoing render as soon as the current processing step finishes.
+6. The first visual source selects landscape or portrait; change it at any time
+   with **Format**. Output dimensions come from the visual source on the timeline
+   with the most pixels, swapping width and height to match the chosen format.
+   Odd dimensions are rounded up to even values for H.264. Content is fitted
+   and centered within that frame. Select **Render preview**, then play or
+   download the resulting MP4. **Cancel render** stops an ongoing render as
+   soon as the current processing step finishes.
 
 The preview is rendered using the same pipeline as the download, so it takes
-time to prepare. Inspector previews show the original source, not the finished
-effects. The project is kept in memory and is lost on refresh. Audio clips,
+time to prepare. The segment preview shows that segment's framing, not the
+other tracks or the finished composite. The project is kept in memory and is
+lost on refresh. Audio clips,
 their processed copies, and the finished MP4 are buffered in memory; large or
 heavily stretched projects can exhaust memory or take a long time, particularly
 on mobile devices. Save your exported video before closing the page.
@@ -55,7 +66,11 @@ and output support vary by browser and device; unsupported files are reported
 instead of silently dropping audio. Chrome on Windows was tested with synthetic
 media. The interface is mobile-first, but actual mobile devices and browsers
 have not yet been certified. Camera capture requires HTTPS or localhost and
-user permission. The camera is released when closed or when the app unmounts.
+user permission. Recording audio additionally requires microphone permission;
+video recording requires browser recording and decoding support. The camera and microphone are
+released when closed or when the app unmounts. Source-sized output may exceed
+the device's encoder or memory limits; failures are reported instead of
+automatically reducing the resolution.
 
 ## Development
 

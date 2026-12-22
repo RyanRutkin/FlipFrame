@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { inspectMedia, inspectMusic, inspectVideoAudio } from './media'
 import { renderLayeredProject } from './layeredRender'
-import { deleteRange, insertClip, projectDuration, resizeClip, sliceClip } from './project'
+import { deleteRange, exportDimensions, insertClip, projectDuration, resizeClip, sliceClip } from './project'
 import type { AudioClip, AudioTrack, Clip, Track, VideoTrack, VisualClip } from './project'
 import { FPS } from './timeline'
-import type { Crop } from './timeline'
+import { applySegmentDraft, draftFromClip, updateDraft } from './segmentDraft'
+import type { SegmentDraft } from './segmentDraft'
+import VisualEditor from './VisualEditor'
 import './App.css'
 
 const PIXELS_PER_SECOND = 80
@@ -33,30 +35,35 @@ function newTrack(kind: 'video' | 'audio', tracks: Track[]): Track {
     : { id: crypto.randomUUID(), kind, name: `Audio ${number}`, clips: [], volume: 1 }
 }
 
-function SourcePreview({ clip }: { clip: Clip }) {
-  const imageRef = useRef<HTMLImageElement>(null)
-  const videoRef = useRef<HTMLVideoElement>(null)
+function SourcePreview({ clip }: { clip: AudioClip }) {
   const audioRef = useRef<HTMLAudioElement>(null)
   useEffect(() => {
     const url = URL.createObjectURL(clip.file)
-    const element = imageRef.current ?? videoRef.current ?? audioRef.current
-    if (element) element.src = url
+    if (audioRef.current) audioRef.current.src = url
     return () => URL.revokeObjectURL(url)
-  }, [clip.file, clip.kind])
-  useEffect(() => {
-    const video = videoRef.current
-    if (video && clip.kind === 'video' && video.readyState >= 1) video.currentTime = clip.sourceStart
-  }, [clip])
-  if (clip.kind === 'audio') return <audio ref={audioRef} controls aria-label={`Source preview: ${clip.file.name}`} />
-  return <div className="source-preview" style={{ aspectRatio: `${clip.width} / ${clip.height}`, maxWidth: 180 * clip.width / clip.height }}>
-    {clip.kind === 'image'
-      ? <img ref={imageRef} alt={`Source preview: ${clip.file.name}`} />
-      : <video ref={videoRef} muted playsInline controls preload="metadata"
-        aria-label={`Source preview: ${clip.file.name}`}
-        onLoadedMetadata={(event) => { event.currentTarget.currentTime = clip.sourceStart }} />}
-    <div role="img" aria-label={`Crop guide for ${clip.file.name}`} className="crop-guide"
-      style={{ left: `${clip.crop.x}%`, top: `${clip.crop.y}%`, width: `${clip.crop.width}%`, height: `${clip.crop.height}%` }} />
-  </div>
+  }, [clip.file])
+  return <audio ref={audioRef} controls aria-label={`Source preview: ${clip.file.name}`} />
+}
+
+function BufferedNumber({ value, onCommit, min = -Infinity, max = Infinity, integer = false }: {
+  value: number; onCommit: (value: number) => void; min?: number; max?: number; integer?: boolean
+}) {
+  const [text, setText] = useState(String(Number(value.toFixed(3))))
+  const [error, setError] = useState(false)
+  const [editing, setEditing] = useState(false)
+  return <>
+    <input type="text" inputMode={min < 0 ? 'text' : integer ? 'numeric' : 'decimal'} value={editing ? text : String(Number(value.toFixed(3)))} aria-invalid={error}
+      onFocus={() => { if (!editing) { setText(String(Number(value.toFixed(3)))); setEditing(true) } }}
+      onChange={(event) => { setText(event.target.value); setEditing(true); setError(false) }}
+      onBlur={() => {
+        const next = text.trim() === '' ? NaN : Number(text)
+        if (!Number.isFinite(next) || next < min || next > max || (integer && !Number.isInteger(next))) {
+          setError(true); return
+        }
+        onCommit(next); setEditing(false)
+      }} />
+    {error && <span className="field-error">Enter a valid value{Number.isFinite(min) && Number.isFinite(max) ? ` between ${min} and ${max}` : ''}.</span>}
+  </>
 }
 
 function ClipThumbnail({ clip }: { clip: VisualClip }) {
@@ -86,6 +93,9 @@ function Studio() {
   const [pixelsPerSecond, setPixelsPerSecond] = useState(PIXELS_PER_SECOND)
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [orientation, setOrientation] = useState<'landscape' | 'portrait'>('landscape')
+  const orientationInitialized = useRef(false)
+  const [draft, setDraft] = useState<SegmentDraft | null>(null)
+  const [draftDirty, setDraftDirty] = useState(false)
   const [fps, setFps] = useState(12)
   const [message, setMessage] = useState('')
   const [pending, setPending] = useState(0)
@@ -94,11 +104,16 @@ function Studio() {
   const [result, setResult] = useState<string | null>(null)
   const [cameraActive, setCameraActive] = useState(false)
   const [cameraStarting, setCameraStarting] = useState(false)
+  const [recording, setRecording] = useState(false)
+  const [recordStarting, setRecordStarting] = useState(false)
   const cameraRef = useRef<HTMLVideoElement>(null)
   const inspectorCameraRef = useRef<HTMLVideoElement>(null)
   const streamRef = useRef<MediaStream | null>(null)
   const cameraRequestRef = useRef(0)
   const cameraCount = useRef(0)
+  const recorderRef = useRef<MediaRecorder | null>(null)
+  const microphoneRef = useRef<MediaStream | null>(null)
+  const recordRequestRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const dragRef = useRef<{ trackId: string; clipId: string; x: number; duration: number } | null>(null)
 
@@ -109,9 +124,22 @@ function Studio() {
   const visualCount = tracks.reduce((count, track) => count + (track.kind === 'video' ? track.clips.length : 0), 0)
   const pageCount = Math.max(1, Math.ceil(tracks.length / TRACKS_PER_PAGE))
   const tickStep = Math.max(1, Math.ceil(duration / 200))
+  const frame = visualCount ? exportDimensions(tracks, orientation) : { width: 16, height: 9 }
+  let draftError = ''
+  if (draft && selectedTrack && selectedClip) {
+    try { applySegmentDraft(selectedTrack, selectedClip, draft) } catch (error) { draftError = messageOf(error) }
+  }
 
   useEffect(() => () => {
     cameraRequestRef.current++
+    recordRequestRef.current++
+    const recorder = recorderRef.current
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.ondataavailable = null
+      recorder.onstop = null
+      recorder.stop()
+    }
+    microphoneRef.current?.getTracks().forEach((track) => track.stop())
     streamRef.current?.getTracks().forEach((track) => track.stop())
     abortRef.current?.abort()
   }, [])
@@ -124,13 +152,22 @@ function Studio() {
   function commit(next: Track[]) {
     tracksRef.current = next
     setTracks(next)
+    if (!draftDirty) {
+      const clip = next.find((track) => track.id === selectedTrackId)?.clips.find((item) => item.id === selectedClipId)
+      setDraft(clip ? draftFromClip(clip) : null)
+    }
     setResult(null)
   }
 
   function select(trackId: string, clipId: string | null, open = true) {
+    if (draftDirty && (trackId !== selectedTrackId || clipId !== selectedClipId)) {
+      setMessage('Save or discard segment changes before selecting another clip.')
+      return
+    }
     setSelectedTrackId(trackId)
     setSelectedClipId(clipId)
     const clip = tracksRef.current.find((track) => track.id === trackId)?.clips.find((item) => item.id === clipId)
+    if (!draftDirty) setDraft(clip ? draftFromClip(clip) : null)
     setSelectionStart(0)
     setSelectionEnd(clip?.duration ?? 0)
     const index = tracksRef.current.findIndex((track) => track.id === trackId)
@@ -144,25 +181,6 @@ function Studio() {
       if (!current.some((track) => track.id === trackId)) throw new Error('The selected track no longer exists.')
       commit(current.map((track) => track.id === trackId ? update(track) : track))
     } catch (error) { setMessage(messageOf(error)) }
-  }
-
-  function editClip(trackId: string, clipId: string, update: (clip: Clip) => Clip) {
-    editTrack(trackId, (track) => {
-      if (track.kind === 'video') {
-        return { ...track, clips: track.clips.map((clip) => {
-          if (clip.id !== clipId) return clip
-          const next = update(clip)
-          if (next.kind === 'audio') throw new Error('Cannot put audio on a video track.')
-          return next
-        }) }
-      }
-      return { ...track, clips: track.clips.map((clip) => {
-        if (clip.id !== clipId) return clip
-        const next = update(clip)
-        if (next.kind !== 'audio') throw new Error('Cannot put video on an audio track.')
-        return next
-      }) }
-    })
   }
 
   function resize(trackId: string, clipId: string, value: number) {
@@ -182,7 +200,7 @@ function Studio() {
   }
 
   function onResizeStart(event: ReactPointerEvent<HTMLButtonElement>, track: Track, clip: Clip) {
-    if (busy || loading) return
+    if (busy || loading || draftDirty) return
     event.stopPropagation()
     event.currentTarget.setPointerCapture(event.pointerId)
     dragRef.current = { trackId: track.id, clipId: clip.id, x: event.clientX, duration: clip.duration }
@@ -223,7 +241,7 @@ function Studio() {
             const audioDuration = sourceEnd - sourceStart
             if (audioDuration < 1 / FPS) throw new Error(`${file.name}: audio is too short to place on the timeline.`)
             const sound: AudioClip = { id: crypto.randomUUID(), kind: 'audio', file, start: audioStart,
-              duration: audioDuration, sourceStart, sourceEnd, pitch: 0 }
+              duration: audioDuration, sourceStart, sourceEnd, sourceDuration: audio.duration, pitch: 0 }
             let audioTrack = next.find((track): track is AudioTrack => track.kind === 'audio' &&
               track.clips.every((other) => other.start + other.duration <= audioStart + 1e-8 ||
                 other.start >= audioStart + audioDuration - 1e-8))
@@ -236,6 +254,10 @@ function Studio() {
               ? { ...track, clips: [...track.clips, sound].sort((a, b) => a.start - b.start) } : track)
           }
           commit(next)
+          if (!orientationInitialized.current) {
+            orientationInitialized.current = true
+            setOrientation(item.height > item.width ? 'portrait' : 'landscape')
+          }
           added++
         } catch (error) { errors.push(`${file.name}: ${messageOf(error)}`) }
       }
@@ -262,7 +284,7 @@ function Studio() {
           }
           const id = target.id
           const clip: AudioClip = { id: crypto.randomUUID(), kind: 'audio', file, start: trackEnd(target),
-            duration: info.duration, sourceStart: 0, sourceEnd: info.duration, pitch: 0 }
+            duration: info.duration, sourceStart: 0, sourceEnd: info.duration, sourceDuration: info.duration, pitch: 0 }
           commit(next.map((track) => track.id === id && track.kind === 'audio'
             ? { ...track, clips: [...track.clips, clip] } : track))
           added++
@@ -274,12 +296,19 @@ function Studio() {
 
   function stopCamera() {
     cameraRequestRef.current++
+    recordRequestRef.current++
+    if (recorderRef.current?.state === 'recording') recorderRef.current.stop()
+    else {
+      microphoneRef.current?.getTracks().forEach((track) => track.stop())
+      microphoneRef.current = null
+    }
     streamRef.current?.getTracks().forEach((track) => track.stop())
     streamRef.current = null
     if (cameraRef.current) cameraRef.current.srcObject = null
     if (inspectorCameraRef.current) inspectorCameraRef.current.srcObject = null
     setCameraActive(false)
     setCameraStarting(false)
+    setRecordStarting(false)
   }
 
   async function startCamera() {
@@ -315,6 +344,54 @@ function Studio() {
       void addVisuals([new File([blob], `camera-frame-${cameraCount.current}.png`, { type: 'image/png' })], 1 / fps)
         .finally(() => setPending((count) => count - 1))
     }, 'image/png')
+  }
+
+  async function startRecording(withAudio: boolean) {
+    const camera = streamRef.current
+    const request = ++recordRequestRef.current
+    if (!camera || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setMessage('Video recording is not supported by this browser.')
+      return
+    }
+    setRecordStarting(true)
+    try {
+      const microphone = withAudio ? await navigator.mediaDevices.getUserMedia({ audio: true }) : null
+      if (request !== recordRequestRef.current || streamRef.current !== camera) {
+        microphone?.getTracks().forEach((track) => track.stop())
+        return
+      }
+      microphoneRef.current = microphone
+      const combined = new MediaStream([...camera.getVideoTracks(), ...(microphone?.getAudioTracks() ?? [])])
+      const type = (withAudio ? ['video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm']
+        : ['video/mp4', 'video/webm;codecs=vp8', 'video/webm'])
+        .find((candidate) => MediaRecorder.isTypeSupported(candidate))
+      const recorder = type ? new MediaRecorder(combined, { mimeType: type }) : new MediaRecorder(combined)
+      const chunks: Blob[] = []
+      let failed = false
+      recorderRef.current = recorder
+      recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data) }
+      recorder.onerror = () => { failed = true; setMessage('Video recording failed. Try another browser or device.') }
+      recorder.onstop = () => {
+        microphone?.getTracks().forEach((track) => track.stop())
+        if (microphoneRef.current === microphone) microphoneRef.current = null
+        if (recorderRef.current === recorder) recorderRef.current = null
+        setRecording(false)
+        if (failed) return
+        const mime = recorder.mimeType.split(';')[0]
+        if (!chunks.length || !mime.startsWith('video/')) { setMessage('The camera did not produce a video.'); return }
+        cameraCount.current++
+        const extension = mime === 'video/mp4' ? 'mp4' : 'webm'
+        void addVisuals([new File(chunks, `camera-video-${cameraCount.current}.${extension}`, { type: mime })])
+      }
+      recorder.start()
+      setRecording(true)
+      setMessage(withAudio ? 'Recording video and microphone audio.' : 'Recording silent video.')
+    } catch (error) {
+      recorderRef.current = null
+      microphoneRef.current?.getTracks().forEach((track) => track.stop())
+      microphoneRef.current = null
+      setMessage(`Video recording could not start: ${messageOf(error)}`)
+    } finally { if (request === recordRequestRef.current) setRecordStarting(false) }
   }
 
   function addTrack(kind: 'video' | 'audio') {
@@ -413,16 +490,6 @@ function Studio() {
     } catch (error) { setMessage(messageOf(error)) }
   }
 
-  function changeClipStart(value: number) {
-    if (!selectedTrack || !selectedClip) return
-    if (!Number.isFinite(value) || value < 0) { setMessage('Clip start must be zero or greater.'); return }
-    if (selectedTrack.clips.some((clip) => clip.id !== selectedClip.id &&
-        clip.start < value + selectedClip.duration - 1e-8 && clip.start + clip.duration > value + 1e-8)) {
-      setMessage('Clips cannot overlap on the same track.'); return
-    }
-    editClip(selectedTrack.id, selectedClip.id, (clip) => ({ ...clip, start: value }))
-  }
-
   function dragSelection(event: ReactPointerEvent<HTMLButtonElement>, side: 'start' | 'end') {
     if (!selectedClip || !event.currentTarget.parentElement) return
     const bounds = event.currentTarget.parentElement.getBoundingClientRect()
@@ -432,35 +499,17 @@ function Studio() {
     else setSelectionEnd(Math.max(value, selectionStart))
   }
 
-  function changeSpeed(speed: number) {
-    if (!selectedClip || !selectedTrack || selectedClip.kind === 'image') return
-    if (!Number.isFinite(speed) || speed < 0.1 || speed > 8) { setMessage('Choose a speed between 0.1× and 8×.'); return }
-    const value = selectedClip.kind === 'audio'
-      ? (selectedClip.sourceEnd - selectedClip.sourceStart) / speed
-      : selectedClip.duration * selectedClip.speed / speed
+  function saveSegment() {
+    if (!draft || !selectedClip || !selectedTrack) return
     try {
-      const updated = resizeClip(selectedTrack, selectedClip.id, value, false)
+      const updated = applySegmentDraft(selectedTrack, selectedClip, draft)
       commit(tracksRef.current.map((track) => track.id === updated.id ? updated : track))
-      if (selectedClip.kind === 'video') editClip(selectedTrack.id, selectedClip.id, (clip) => clip.kind === 'video' ? { ...clip, speed } : clip)
-      setSelectionStart(0); setSelectionEnd(value)
+      const saved = updated.clips.find((clip) => clip.id === selectedClip.id)
+      setSelectionStart(0); setSelectionEnd(saved?.duration ?? selectedClip.duration)
+      if (saved) setDraft(draftFromClip(saved))
+      setDraftDirty(false)
+      setMessage('Segment changes saved.')
     } catch (error) { setMessage(messageOf(error)) }
-  }
-
-  function updateSourceRange(which: 'sourceStart' | 'sourceEnd', value: number) {
-    if (!selectedClip || !selectedTrack || selectedClip.kind === 'image') return
-    const start = which === 'sourceStart' ? value : selectedClip.sourceStart
-    const end = which === 'sourceEnd' ? value : selectedClip.sourceEnd
-    const maximum = selectedClip.kind === 'video' ? selectedClip.sourceDuration : Infinity
-    if (!Number.isFinite(value) || start < 0 || end <= start || end > maximum) {
-      setMessage('Choose a valid source range.'); return
-    }
-    const oldSpan = selectedClip.sourceEnd - selectedClip.sourceStart
-    const duration = selectedClip.duration * (end - start) / oldSpan
-    if (duration < 1 / FPS) { setMessage('The clip must be at least one frame long.'); return }
-    const updated = resizeClip(selectedTrack, selectedClip.id, duration, false)
-    commit(tracksRef.current.map((track) => track.id === updated.id ? updated : track))
-    editClip(selectedTrack.id, selectedClip.id, (clip) => clip.kind === 'image' ? clip : { ...clip, sourceStart: start, sourceEnd: end })
-    setSelectionStart(0); setSelectionEnd(duration)
   }
 
   async function render() {
@@ -487,7 +536,7 @@ function Studio() {
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (busy || loading || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement ||
+      if (busy || loading || draftDirty || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement ||
           event.target instanceof HTMLSelectElement) return
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && selectedClip) { event.preventDefault(); copySelection(false) }
       else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'x' && selectedClip) { event.preventDefault(); removeSelection(false, true) }
@@ -522,9 +571,9 @@ function Studio() {
                 onChange={(event) => setPixelsPerSecond(Number(event.target.value))}>
                 {zoomLevels.map((zoom) => <option key={zoom} value={zoom}>{zoom / 80}×</option>)}
               </select></label>
-              <button type="button" disabled={busy || loading || !selectedClip} onClick={() => copySelection(false)}>Copy clip</button>
-              <button type="button" disabled={busy || loading || !clipboard || !selectedTrack} onClick={pasteClip}>Paste clip</button>
-              <button type="button" disabled={busy || loading || !selectedClip} onClick={() => removeSelection(false)}>Delete clip</button>
+              <button type="button" disabled={busy || loading || draftDirty || !selectedClip} onClick={() => copySelection(false)}>Copy clip</button>
+              <button type="button" disabled={busy || loading || draftDirty || !clipboard || !selectedTrack} onClick={pasteClip}>Paste clip</button>
+              <button type="button" disabled={busy || loading || draftDirty || !selectedClip} onClick={() => removeSelection(false)}>Delete clip</button>
             </div>
           </div>
           <div className="timeline-scroll" aria-label="Timeline tracks">
@@ -549,7 +598,7 @@ function Studio() {
                         onPointerDown={(event) => onResizeStart(event, track, clip)} onPointerMove={onResizeMove}
                         onPointerUp={() => { dragRef.current = null }} onPointerCancel={() => { dragRef.current = null }}
                         onKeyDown={(event) => {
-                          if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+                          if (!draftDirty && (event.key === 'ArrowRight' || event.key === 'ArrowLeft')) {
                             event.preventDefault()
                             resize(track.id, clip.id, clip.duration + (event.key === 'ArrowRight' ? 1 : -1) * (event.shiftKey ? 0.5 : 1 / FPS))
                           }
@@ -561,8 +610,8 @@ function Studio() {
           </div>
           <div className="track-footer">
             <div className="track-add">
-              <button type="button" disabled={busy || loading} onClick={() => addTrack('video')}>+ Video track</button>
-              <button type="button" disabled={busy || loading} onClick={() => addTrack('audio')}>+ Audio track</button>
+              <button type="button" disabled={busy || loading || draftDirty} onClick={() => addTrack('video')}>+ Video track</button>
+              <button type="button" disabled={busy || loading || draftDirty} onClick={() => addTrack('audio')}>+ Audio track</button>
             </div>
             <div className="track-pages">
               <button type="button" aria-label="Previous tracks" disabled={page === 0} onClick={() => setPage(page - 1)}>↑</button>
@@ -579,21 +628,26 @@ function Studio() {
           <section className="inspector-section">
             <h3>Add media</h3>
             <div className="add-media">
-              <label className="upload-button">+ Video / photo<input type="file" aria-label="Add videos or photos" accept="image/*,video/*" multiple disabled={busy || loading}
+              <label className="upload-button">+ Video / photo<input type="file" aria-label="Add videos or photos" accept="image/*,video/*" multiple disabled={busy || loading || draftDirty || recording || recordStarting}
                 onChange={(event) => handleFileChange(event, 'visual')} /></label>
-              <label className="upload-button">+ Audio<input type="file" aria-label="Add audio" accept="audio/*" multiple disabled={busy || loading}
+              <label className="upload-button">+ Audio<input type="file" aria-label="Add audio" accept="audio/*" multiple disabled={busy || loading || draftDirty || recording || recordStarting}
                 onChange={(event) => handleFileChange(event, 'audio')} /></label>
             </div>
             <p className="hint">Media is added to the selected matching track. Video audio is added to an independent audio track.</p>
             {cameraActive && <video ref={inspectorCameraRef} className="camera-inspector-preview" autoPlay muted playsInline aria-label="Inspector camera preview" />}
             <div className="camera-actions">
               {cameraActive
-                ? <><button type="button" disabled={busy || loading} onClick={capture}>Capture frame</button><button type="button" onClick={stopCamera}>Close camera</button></>
-                : <button type="button" disabled={busy || loading || cameraStarting} onClick={startCamera}>{cameraStarting ? 'Opening camera...' : 'Open camera'}</button>}
+                ? <><button type="button" disabled={busy || loading || draftDirty || recording || recordStarting} onClick={capture}>Capture frame</button>
+                  {recording
+                    ? <button type="button" onClick={() => { if (recorderRef.current?.state === 'recording') recorderRef.current.stop() }}>Stop recording</button>
+                    : <><button type="button" disabled={busy || loading || draftDirty || recordStarting} onClick={() => void startRecording(true)}>
+                      {recordStarting ? 'Starting recording...' : 'Record video'}</button>
+                      <button type="button" disabled={busy || loading || draftDirty || recordStarting} onClick={() => void startRecording(false)}>Record silent video</button></>}
+                  <button type="button" onClick={stopCamera}>Close camera</button></>
+                : <button type="button" disabled={busy || loading || cameraStarting || draftDirty} onClick={startCamera}>{cameraStarting ? 'Opening camera...' : 'Open camera'}</button>}
             </div>
-            <label>Stop-motion frames per second<input type="number" min="1" max="30" step="1" value={fps} disabled={busy || loading}
-              onChange={(event) => setFps(Number(event.target.value))} /></label>
-            <button type="button" disabled={busy || loading || !Number.isInteger(fps) || fps < 1 || fps > 30 ||
+            <label>Stop-motion frames per second<BufferedNumber value={fps} onCommit={setFps} min={1} max={30} integer /></label>
+            <button type="button" disabled={busy || loading || draftDirty || !Number.isInteger(fps) || fps < 1 || fps > 30 ||
               !tracks.some((track) => track.kind === 'video' && track.clips.some((clip) => clip.kind === 'image'))}
               onClick={() => {
                 commit(tracksRef.current.map((track) => {
@@ -615,52 +669,57 @@ function Studio() {
                 onChange={(event) => editTrack(selectedTrack.id, (track) => track.kind === 'video' ? { ...track, opacity: Number(event.target.value) / 100 } : track)} /></label>
               <label>Size: {Math.round(selectedTrack.scale * 100)}%<input type="range" min="10" max="200" value={selectedTrack.scale * 100}
                 onChange={(event) => editTrack(selectedTrack.id, (track) => track.kind === 'video' ? { ...track, scale: Number(event.target.value) / 100 } : track)} /></label>
-              <div className="field-pair">{(['x', 'y'] as const).map((key) => <label key={key}>{key === 'x' ? 'Horizontal' : 'Vertical'} offset (%)<input type="number" value={selectedTrack[key]}
-                onChange={(event) => editTrack(selectedTrack.id, (track) => track.kind === 'video' ? { ...track, [key]: Number(event.target.value) } : track)} /></label>)}</div>
+              <div className="field-pair">{(['x', 'y'] as const).map((key) => <label key={key}>{key === 'x' ? 'Horizontal' : 'Vertical'} offset (%)
+                <BufferedNumber value={selectedTrack[key]} onCommit={(value) => editTrack(selectedTrack.id, (track) => track.kind === 'video' ? { ...track, [key]: value } : track)} /></label>)}</div>
             </> : <label>Track volume: {Math.round(selectedTrack.volume * 100)}%<input type="range" min="0" max="100" value={selectedTrack.volume * 100}
               onChange={(event) => editTrack(selectedTrack.id, (track) => track.kind === 'audio' ? { ...track, volume: Number(event.target.value) / 100 } : track)} /></label>}
             <div className="edit-buttons"><button type="button" onClick={() => moveTrack(-1)}>Move track up</button>
               <button type="button" onClick={() => moveTrack(1)}>Move track down</button></div>
-            <button type="button" disabled={busy || loading || (selectedTrack.kind === 'video' && tracks.filter((track) => track.kind === 'video').length === 1)}
+            <button type="button" disabled={busy || loading || draftDirty || (selectedTrack.kind === 'video' && tracks.filter((track) => track.kind === 'video').length === 1)}
               onClick={() => {
                 const next = tracksRef.current.filter((track) => track.id !== selectedTrack.id)
                 commit(next)
                 select(next[0].id, null)
               }}>Delete track</button>
           </section>}
-          {selectedClip && selectedTrack && <section className="inspector-section">
+          {selectedClip && selectedTrack && draft && <section className="inspector-section">
             <div className="section-title"><h3>Segment editor</h3><span>{selectedClip.kind}</span></div>
             <strong className="clip-filename">{selectedClip.file.name}</strong>
-            <SourcePreview clip={selectedClip} />
-            <p className="hint">Source preview is unprocessed; render the project to preview edits.</p>
+            {selectedClip.kind === 'audio' ? <SourcePreview clip={selectedClip} />
+              : selectedTrack.kind === 'video' && <VisualEditor clip={selectedClip} track={selectedTrack} draft={draft} frame={frame}
+                onChange={(next) => { setDraft(next); setDraftDirty(true) }} />}
+            <p className="hint">Save segment changes before rendering or editing another clip.</p>
             <div className="field-pair">
-              <label>Clip start (seconds)<input type="number" min="0" step="0.01" value={Number(selectedClip.start.toFixed(3))}
-                onChange={(event) => changeClipStart(Number(event.target.value))} /></label>
-              <label>Clip duration (seconds)<input type="number" min={1 / FPS} step="0.01" value={Number(selectedClip.duration.toFixed(3))}
-                onChange={(event) => resize(selectedTrack.id, selectedClip.id, Number(event.target.value))} /></label>
+              <label>Clip start (seconds)<input type="text" inputMode="decimal" value={draft.start}
+                aria-invalid={draftDirty && draftError.startsWith('Clip start')} aria-describedby={draftDirty && draftError ? 'segment-error' : undefined}
+                onChange={(event) => { setDraft(updateDraft(draft, selectedClip, 'start', event.target.value)); setDraftDirty(true) }} /></label>
+              <label>Clip duration (seconds)<input type="text" inputMode="decimal" value={draft.duration}
+                aria-invalid={draftDirty && /duration/i.test(draftError)} aria-describedby={draftDirty && draftError ? 'segment-error' : undefined}
+                onChange={(event) => { setDraft(updateDraft(draft, selectedClip, 'duration', event.target.value)); setDraftDirty(true) }} /></label>
             </div>
-            <label>Move clip to track<select aria-label="Move clip to track" value={selectedTrack.id} onChange={(event) => moveClipToTrack(event.target.value)}>
+            <label>Move clip to track<select aria-label="Move clip to track" disabled={draftDirty} value={selectedTrack.id} onChange={(event) => moveClipToTrack(event.target.value)}>
               {tracks.filter((track) => (track.kind === 'audio') === (selectedClip.kind === 'audio'))
                 .map((track) => <option key={track.id} value={track.id}>{track.name}</option>)}
             </select></label>
             {selectedClip.kind !== 'image' && <>
               <div className="field-pair">
-                <label>Source start (seconds)<input type="number" min="0" step="0.01" value={Number(selectedClip.sourceStart.toFixed(3))}
-                  onChange={(event) => updateSourceRange('sourceStart', Number(event.target.value))} /></label>
-                <label>Source end (seconds)<input type="number" min="0" step="0.01" value={Number(selectedClip.sourceEnd.toFixed(3))}
-                  onChange={(event) => updateSourceRange('sourceEnd', Number(event.target.value))} /></label>
+                <label>Source start (seconds)<input type="text" inputMode="decimal" value={draft.sourceStart}
+                  aria-invalid={draftDirty && /source range/i.test(draftError)} aria-describedby={draftDirty && draftError ? 'segment-error' : undefined}
+                  onChange={(event) => { setDraft(updateDraft(draft, selectedClip, 'sourceStart', event.target.value)); setDraftDirty(true) }} /></label>
+                <label>Source end (seconds)<input type="text" inputMode="decimal" value={draft.sourceEnd}
+                  aria-invalid={draftDirty && /source range/i.test(draftError)} aria-describedby={draftDirty && draftError ? 'segment-error' : undefined}
+                  onChange={(event) => { setDraft(updateDraft(draft, selectedClip, 'sourceEnd', event.target.value)); setDraftDirty(true) }} /></label>
               </div>
-              <label>Speed (×)<input type="number" min="0.1" max="8" step="0.1"
-                value={Number((selectedClip.kind === 'audio' ? (selectedClip.sourceEnd - selectedClip.sourceStart) / selectedClip.duration : selectedClip.speed).toFixed(2))}
-                onChange={(event) => changeSpeed(Number(event.target.value))} /></label>
+              <label>Speed (×)<input type="text" inputMode="decimal" value={draft.speed}
+                aria-invalid={draftDirty && /speed/i.test(draftError)} aria-describedby={draftDirty && draftError ? 'segment-error' : undefined}
+                onChange={(event) => { setDraft(updateDraft(draft, selectedClip, 'speed', event.target.value)); setDraftDirty(true) }} /></label>
             </>}
-            {selectedClip.kind === 'audio' ? <label>Pitch (semitones)<input type="number" min="-24" max="24" step="1" value={selectedClip.pitch}
-              onChange={(event) => editClip(selectedTrack.id, selectedClip.id, (clip) => clip.kind === 'audio' ? { ...clip, pitch: Number(event.target.value) } : clip)} /></label>
-              : <details open><summary>Crop rectangle</summary><div className="field-pair">
-                {([['x', 'Crop left (%)'], ['y', 'Crop top (%)'], ['width', 'Crop width (%)'], ['height', 'Crop height (%)']] as [keyof Crop, string][]).map(([key, label]) =>
-                  <label key={key}>{label}<input type="number" min="0" max="100" step="1" value={selectedClip.crop[key]}
-                    onChange={(event) => editClip(selectedTrack.id, selectedClip.id, (clip) => clip.kind === 'audio' ? clip : { ...clip, crop: { ...clip.crop, [key]: Number(event.target.value) } })} /></label>)}
-              </div></details>}
+            {selectedClip.kind === 'audio' && <label>Pitch (semitones)<input type="text" inputMode="text" value={draft.pitch}
+              aria-invalid={draftDirty && /pitch/i.test(draftError)} aria-describedby={draftDirty && draftError ? 'segment-error' : undefined}
+              onChange={(event) => { setDraft(updateDraft(draft, selectedClip, 'pitch', event.target.value)); setDraftDirty(true) }} /></label>}
+            {draftDirty && draftError && <p id="segment-error" className="field-error" role="alert">{draftError}</p>}
+            <div className="edit-buttons"><button type="button" className="primary" disabled={!draftDirty || !!draftError} onClick={saveSegment}>Save segment</button>
+              <button type="button" disabled={!draftDirty} onClick={() => { setDraft(draftFromClip(selectedClip)); setDraftDirty(false); setMessage('Segment changes discarded.') }}>Discard changes</button></div>
             <div className="range-editor">
               <h4>Time selection</h4>
               <div className="range-strip"><span style={{ left: `${selectionStart / selectedClip.duration * 100}%`,
@@ -676,19 +735,17 @@ function Studio() {
               <label>Drag selection end<input type="range" min="0" max={selectedClip.duration} step={1 / FPS} value={selectionEnd}
                 onChange={(event) => setSelectionEnd(Math.max(Number(event.target.value), selectionStart))} /></label>
               <div className="field-pair">
-                <label>Selection start (seconds)<input type="number" min="0" max={selectedClip.duration} step="0.01" value={Number(selectionStart.toFixed(3))}
-                  onChange={(event) => setSelectionStart(Number(event.target.value))} /></label>
-                <label>Selection end (seconds)<input type="number" min="0" max={selectedClip.duration} step="0.01" value={Number(selectionEnd.toFixed(3))}
-                  onChange={(event) => setSelectionEnd(Number(event.target.value))} /></label>
+                <label>Selection start (seconds)<BufferedNumber value={selectionStart} min={0} max={selectionEnd} onCommit={setSelectionStart} /></label>
+                <label>Selection end (seconds)<BufferedNumber value={selectionEnd} min={selectionStart} max={selectedClip.duration} onCommit={setSelectionEnd} /></label>
               </div>
-              <div className="edit-buttons"><button type="button" onClick={() => copySelection(true)}>Copy selection</button>
-                <button type="button" onClick={() => removeSelection(true, true)}>Cut selection</button>
-                <button type="button" onClick={() => removeSelection(true)}>Delete selection</button>
-                <button type="button" disabled={!clipboard} onClick={pasteClip}>Paste selection</button></div>
+              <div className="edit-buttons"><button type="button" disabled={draftDirty} onClick={() => copySelection(true)}>Copy selection</button>
+                <button type="button" disabled={draftDirty} onClick={() => removeSelection(true, true)}>Cut selection</button>
+                <button type="button" disabled={draftDirty} onClick={() => removeSelection(true)}>Delete selection</button>
+                <button type="button" disabled={draftDirty || !clipboard} onClick={pasteClip}>Paste selection</button></div>
               <p className="hint">Paste inserts after the selected clip and shifts later clips on that track.</p>
             </div>
-            <div className="edit-buttons"><button type="button" onClick={() => moveClip(-1)}>Move earlier</button>
-              <button type="button" onClick={() => moveClip(1)}>Move later</button></div>
+            <div className="edit-buttons"><button type="button" disabled={draftDirty} onClick={() => moveClip(-1)}>Move earlier</button>
+              <button type="button" disabled={draftDirty} onClick={() => moveClip(1)}>Move later</button></div>
           </section>}
           {!selectedClip && <p className="inspector-empty">Select a clip to edit its range, crop, speed, or pitch.</p>}
           <p className="hint notice-link"><a href={`${import.meta.env.BASE_URL}third-party-notices.html`} target="_blank" rel="noreferrer">Third-party notices</a></p>
@@ -703,8 +760,8 @@ function Studio() {
       </select></label>
       <div className="export-actions">
         {busy && <><progress max="1" value={progress} /><button type="button" onClick={() => abortRef.current?.abort()}>Cancel render</button></>}
-        {result && <a className="download" href={result} download="flipframe.mp4">Download MP4 ↓</a>}
-        <button type="button" className="primary" disabled={!visualCount || busy || loading} onClick={render}>Render preview</button>
+        {result && !draftDirty && <a className="download" href={result} download="flipframe.mp4">Download MP4 ↓</a>}
+        <button type="button" className="primary" disabled={!visualCount || busy || loading || draftDirty || recording || recordStarting} onClick={render}>Render preview</button>
       </div>
       <p role="status" aria-live="polite" className="status">{message}</p>
     </footer>

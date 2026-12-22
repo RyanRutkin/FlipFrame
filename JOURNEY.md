@@ -70,3 +70,17 @@
 - Include the unmodified media-library license texts and source provenance in
   the published static files. Review distribution obligations and refresh the
   notices when upgrading those libraries.
+
+## Mobile editor refinements
+
+- Segment edits now remain drafts until validated and saved; clearing a numeric
+  field no longer silently commits zero. Tests exercise partial input and audio
+  speed boundaries before checking the rendered output.
+- Export resolution comes from the largest timeline source, not the preview
+  element. A selected orientation swaps the dimensions, and odd dimensions are
+  rounded up for H.264 encoders. Large source resolutions may exceed device
+  capabilities, especially on mobile.
+- Camera recording uses the browser's supported recording format and requests
+  microphone permission separately; the resulting video and audio are imported
+  as independent tracks. The automated test uses simulated devices and does not
+  replace testing on a physical phone.

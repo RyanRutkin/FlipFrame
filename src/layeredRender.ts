@@ -5,7 +5,7 @@ import {
 } from 'mediabunny'
 import { SoundTouch } from '@soundtouchjs/core'
 import { cropPixels, FPS } from './timeline'
-import { frameBoundary, projectDuration } from './project'
+import { exportDimensions, frameBoundary, projectDuration } from './project'
 import type { AudioClip, Track, VideoClip, VideoTrack, VisualClip } from './project'
 
 const SAMPLE_RATE = 48000
@@ -32,7 +32,12 @@ function validate(tracks: Track[]) {
       if (index && clips[index - 1].start + clips[index - 1].duration > clip.start + epsilon) {
         throw new Error(`Clips overlap on ${track.name}. Move one to another track or change its start.`)
       }
-      if (clip.kind !== 'audio') cropPixels(clip.crop, clip.width, clip.height)
+      if (clip.kind !== 'audio') {
+        cropPixels(clip.crop, clip.width, clip.height)
+        if (![clip.scale ?? 1, clip.x ?? 0, clip.y ?? 0].every(Number.isFinite) || (clip.scale ?? 1) <= 0) {
+          throw new Error(`Check the size and position of ${clip.file.name}.`)
+        }
+      }
       if (clip.kind === 'video' && (![clip.speed, clip.sourceStart, clip.sourceEnd, clip.sourceDuration].every(Number.isFinite) || clip.speed <= 0 ||
           clip.sourceStart < 0 || clip.sourceEnd > clip.sourceDuration || clip.sourceStart >= clip.sourceEnd)) {
         throw new Error(`Check the video range and speed for ${clip.file.name}.`)
@@ -49,14 +54,16 @@ function validate(tracks: Track[]) {
   }
 }
 
-function drawVisual(context: CanvasRenderingContext2D, image: CanvasImageSource, width: number, height: number, track: VideoTrack) {
+function drawVisual(context: CanvasRenderingContext2D, image: CanvasImageSource, clip: VisualClip, track: VideoTrack) {
   const canvas = context.canvas
-  const scale = Math.min(canvas.width / width, canvas.height / height) * track.scale
-  const w = width * scale
-  const h = height * scale
+  const scale = Math.min(canvas.width / clip.width, canvas.height / clip.height) * track.scale * (clip.scale ?? 1)
+  const crop = cropPixels(clip.crop, clip.width, clip.height)
+  const w = clip.width * scale
+  const h = clip.height * scale
   context.globalAlpha = track.opacity
-  context.drawImage(image, (canvas.width - w) / 2 + canvas.width * track.x / 100,
-    (canvas.height - h) / 2 + canvas.height * track.y / 100, w, h)
+  context.drawImage(image, (canvas.width - w) / 2 + canvas.width * (track.x + (clip.x ?? 0) * track.scale) / 100 + crop.left * scale,
+    (canvas.height - h) / 2 + canvas.height * (track.y + (clip.y ?? 0) * track.scale) / 100 + crop.top * scale,
+    crop.width * scale, crop.height * scale)
   context.globalAlpha = 1
 }
 
@@ -175,8 +182,7 @@ export async function renderLayeredProject(
   tracks: Track[], orientation: 'landscape' | 'portrait', signal: AbortSignal, report: Progress,
 ): Promise<Blob> {
   validate(tracks)
-  const width = orientation === 'landscape' ? 1280 : 720
-  const height = orientation === 'landscape' ? 720 : 1280
+  const { width, height } = exportDimensions(tracks, orientation)
   const totalFrames = frameBoundary(projectDuration(tracks))
   const duration = totalFrames / FPS
   const videoTracks = tracks.filter((track): track is VideoTrack => track.kind === 'video')
@@ -250,11 +256,11 @@ export async function renderLayeredProject(
               if (!prepared) throw new Error(`Media ${clip.file.name} is unavailable.`)
               if (clip.kind === 'image') {
                 if (!prepared.image) throw new Error(`Image ${clip.file.name} is unavailable.`)
-                drawVisual(context, prepared.image, prepared.image.width, prepared.image.height, track)
+                drawVisual(context, prepared.image, clip, track)
               } else {
                 const next = await prepared.frames?.next()
                 if (!next || next.done || !next.value) throw new Error(`A frame in ${clip.file.name} could not be decoded.`)
-                drawVisual(context, next.value.canvas, next.value.canvas.width, next.value.canvas.height, track)
+                drawVisual(context, next.value.canvas, clip, track)
               }
             }
           }
