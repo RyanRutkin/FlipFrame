@@ -1,7 +1,31 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { cropPixels } from '../src/timeline.ts'
-import { deleteRange, frameBoundary, projectDuration, resizeClip, sliceClip } from '../src/project.ts'
+import { deleteRange, exportDimensions, frameBoundary, projectDuration, resizeClip, sliceClip } from '../src/project.ts'
+import { applySegmentDraft, draftFromClip, updateDraft } from '../src/segmentDraft.ts'
+
+test('export dimensions follow the largest source and the selected orientation', () => {
+  const clip = (width, height) => ({ width, height })
+  const tracks = [{ kind: 'video', clips: [clip(320, 180), clip(481, 721)] }]
+  assert.deepEqual(exportDimensions(tracks, 'portrait'), { width: 482, height: 722 })
+  assert.deepEqual(exportDimensions(tracks, 'landscape'), { width: 722, height: 482 })
+})
+
+test('segment drafts validate partial values and preserve exact audio speed at the limits', () => {
+  const clip = { id: 'a', kind: 'audio', file: {}, start: 0, duration: 1, sourceStart: 0, sourceEnd: 1, sourceDuration: 1, pitch: 0 }
+  const track = { id: 't', kind: 'audio', name: 'Audio', volume: 1, clips: [clip] }
+  let draft = draftFromClip(clip)
+  draft = updateDraft(draft, clip, 'speed', '')
+  assert.throws(() => applySegmentDraft(track, clip, draft), /speed/i)
+  draft = updateDraft(draft, clip, 'speed', '8')
+  const saved = applySegmentDraft(track, clip, draft).clips[0]
+  assert.equal((saved.sourceEnd - saved.sourceStart) / saved.duration, 8)
+  draft = updateDraft(draftFromClip(clip), clip, 'sourceEnd', '2')
+  assert.throws(() => applySegmentDraft(track, clip, draft), /source range/i)
+  const image = { id: 'i', kind: 'image', file: {}, start: 0, duration: 1 / 30, width: 32, height: 32, crop: { x: 0, y: 0, width: 100, height: 100 } }
+  const videoTrack = { id: 'v', kind: 'video', clips: [image], opacity: 1, scale: 1, x: 0, y: 0 }
+  assert.equal(applySegmentDraft(videoTrack, image, draftFromClip(image)).clips[0].duration, 1 / 30)
+})
 
 test('crop uses source dimensions and rejects invalid rectangles', () => {
   assert.deepEqual(cropPixels({ x: 10, y: 20, width: 80, height: 60 }, 320, 180),
