@@ -8,12 +8,19 @@ upload or processing server.
 
 1. Open the **Inspector** on mobile, then add video, photos, or audio. New media
    is appended to the selected matching track. Audio from a video is imported
-   as a separate audio clip, initially aligned with the video's visible range.
+   as a separate audio clip on the video track's associated audio line, initially
+   aligned with the video's visible range. The starting video and audio lines
+   are associated. If the associated audio line is deleted, an empty unassociated
+   audio line is reused or a new one is created on the next import. If imported
+   audio would overlap existing audio, a new audio line becomes the video line's
+   sole association; the old audio line and its clips are preserved.
 2. Add video and audio tracks below the timeline. Tracks play simultaneously;
    new video tracks start at the top, and higher video tracks appear in front.
-   Recordings with audio create a new audio track. Select a track to change its opacity,
+   Recordings use the same audio association rules as imported videos. Select a track to change its opacity,
    size, position, or volume, or to change its ordering.
-3. Select a clip for its segment editor. Drag its right edge to resize it and
+3. Select a clip for its segment editor. Drag its body to slide it in time or
+   drop it on another matching video or audio line. Moves snap to frame boundaries,
+   leave other clips unchanged, and reject overlaps. Drag its right edge to resize it and
    ripple later clips on that track. Images hold for the chosen duration;
    videos reveal available source footage and then freeze their final frame.
    Audio stretches without intentionally changing its pitch. Edit timing,
@@ -23,7 +30,7 @@ upload or processing server.
    and drag a preview corner; drag the selected area to position it. These
    segment adjustments are independent of track-wide size and position.
    Video and audio clips are independent after import: edits do not keep them
-   synchronized automatically.
+   synchronized automatically. Moving clips does not change line associations.
 4. To edit multiple clips, Shift-click them on desktop. On mobile, long-press a
    clip, tap additional clips, and choose **Edit selected**; the **Select
    multiple** button provides an alternative. The group editor shows only
@@ -44,8 +51,10 @@ upload or processing server.
    and use **Apply to all images**. Camera frames use that rate automatically.
    Alternatively, record video with microphone audio, or record silent video,
    using the camera controls.
-   Use the timeline zoom for short clips and the arrow buttons to page through
-   tracks. The inspector scrolls independently; close it to see the timeline
+   Use the timeline zoom for short clips. Scroll the timeline vertically to see
+   all lines and horizontally to see later times; dragging near its edges also
+   scrolls. On touch screens, scroll from a track label or empty lane, and drag
+   from a segment's body. The inspector scrolls independently; close it to see the timeline
    on a phone.
 7. The first visual source selects landscape or portrait; change it at any time
    with **Format**. Output dimensions come from the visual source on the timeline

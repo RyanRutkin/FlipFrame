@@ -23,6 +23,7 @@ export type Clip = VisualClip | AudioClip
 export type VideoTrack = {
   id: string
   kind: 'video'
+  audioTrackId?: string
   name: string
   clips: VisualClip[]
   opacity: number
@@ -41,6 +42,64 @@ export type Track = VideoTrack | AudioTrack
 
 const minimumDuration = 1 / FPS
 const epsilon = 1e-8
+
+function overlaps(a: Clip, b: Clip) {
+  return a.start < b.start + b.duration - epsilon && a.start + a.duration > b.start + epsilon
+}
+
+export function addVideoClip(
+  tracks: Track[], trackId: string, clip: VisualClip, sound: AudioClip | null, createAudioTrack: () => AudioTrack,
+) {
+  const target = tracks.find((track): track is VideoTrack => track.id === trackId && track.kind === 'video')
+  if (!target) throw new Error('Add a video track first.')
+  if (target.clips.some((other) => overlaps(other, clip))) throw new Error('Video clips cannot overlap on a track.')
+  let next = tracks
+  let audioTrackId = target.audioTrackId
+  if (sound) {
+    let audioTrack = tracks.find((track): track is AudioTrack => track.id === audioTrackId && track.kind === 'audio')
+    if (!audioTrack) {
+      audioTrack = tracks.find((track): track is AudioTrack => track.kind === 'audio' && !track.clips.length &&
+        !tracks.some((video) => video.kind === 'video' && video.audioTrackId === track.id))
+    }
+    if (!audioTrack || audioTrack.clips.some((other) => overlaps(other, sound))) {
+      audioTrack = createAudioTrack()
+      next = [...tracks, audioTrack]
+    }
+    audioTrackId = audioTrack.id
+  }
+  return next.map((track): Track => {
+    if (track.id === trackId && track.kind === 'video') return { ...track, audioTrackId, clips: [...track.clips, clip] }
+    if (sound && track.id === audioTrackId && track.kind === 'audio') {
+      return { ...track, clips: [...track.clips, sound].sort((a, b) => a.start - b.start) }
+    }
+    return track
+  })
+}
+
+export function moveTimelineClip(tracks: Track[], sourceId: string, clipId: string, targetId: string, start: number) {
+  const source = tracks.find((track) => track.id === sourceId)
+  const clip = source?.clips.find((item) => item.id === clipId)
+  if (!clip) throw new Error('The selected clip no longer exists.')
+  const target = tracks.find((track) => track.id === targetId)
+  if (!target) throw new Error('The destination track no longer exists.')
+  if ((target.kind === 'audio') !== (clip.kind === 'audio')) throw new Error('Choose a matching video or audio track.')
+  if (!Number.isFinite(start) || start < 0) throw new Error('Clip position must be zero or greater.')
+  const moved = { ...clip, start }
+  if (target.clips.some((other) => other.id !== clipId && overlaps(other, moved))) {
+    throw new Error('Clips cannot overlap on the destination track.')
+  }
+  return tracks.map((track): Track => {
+    if (track.id !== sourceId && track.id !== targetId) return track
+    if (track.kind === 'video') {
+      const clips = track.clips.filter((item) => item.id !== clipId)
+      if (track.id === targetId && moved.kind !== 'audio') clips.push(moved)
+      return { ...track, clips: clips.sort((a, b) => a.start - b.start) }
+    }
+    const clips = track.clips.filter((item) => item.id !== clipId)
+    if (track.id === targetId && moved.kind === 'audio') clips.push(moved)
+    return { ...track, clips: clips.sort((a, b) => a.start - b.start) }
+  })
+}
 
 export function frameBoundary(seconds: number) {
   const boundary = Math.ceil(seconds * FPS - epsilon)

@@ -29,6 +29,116 @@ async function addSyncedVideo(page, includeSecond = false) {
   }, includeSecond)
 }
 
+test('all timeline lines scroll vertically on desktop and mobile', async ({ page }) => {
+  for (const viewport of [{ width: 1280, height: 720 }, { width: 375, height: 667 }]) {
+    await page.setViewportSize(viewport)
+    await page.goto('/')
+    for (let index = 0; index < 5; index++) {
+      await page.getByRole('button', { name: '+ Audio track' }).click()
+      if (viewport.width < 760) await page.getByRole('button', { name: 'Close inspector' }).click()
+    }
+    await expect(page.locator('.track-row')).toHaveCount(7)
+    const scroll = page.getByLabel('Timeline tracks')
+    const before = await scroll.evaluate((element) => {
+      element.scrollTop = 0
+      return { height: element.clientHeight, content: element.scrollHeight, overflow: getComputedStyle(element).overflowY }
+    })
+    expect(before.content).toBeGreaterThan(before.height)
+    expect(before.overflow).toBe('auto')
+    await scroll.hover()
+    await page.mouse.wheel(0, 600)
+    await expect.poll(() => scroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+    await expect(page.getByRole('button', { name: 'Select track Audio 6' })).toBeInViewport()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+  }
+})
+
+test('video audio uses its associated line and replaces that association on overlap', async ({ page }) => {
+  await page.goto('/')
+  await addSyncedVideo(page)
+  await expect(page.locator('.track-row')).toHaveCount(2)
+  const row = (name) => page.locator('.track-row').filter({ has: page.getByRole('button', { name: `Select track ${name}` }) })
+  await expect(row('Audio 1').getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(1)
+  await row('Audio 1').getByRole('button', { name: 'Select clip synced.mp4' }).click()
+  await page.getByLabel('Clip start (seconds)', { exact: true }).fill('2')
+  await page.getByRole('button', { name: 'Save segment' }).click()
+  await page.getByRole('button', { name: 'Select track Video 1' }).click()
+  await addSyncedVideo(page)
+  await expect(page.locator('.track-row')).toHaveCount(3)
+  await expect(row('Audio 2').getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(1)
+  await expect(row('Audio 1').getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(1)
+  await addSyncedVideo(page)
+  await expect(row('Audio 2').getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(2)
+  await expect(page.locator('.track-row')).toHaveCount(3)
+  await page.getByRole('button', { name: 'Select track Audio 2' }).click()
+  await page.getByRole('button', { name: 'Delete track', exact: true }).click()
+  await page.getByRole('button', { name: 'Select track Video 1' }).click()
+  await addSyncedVideo(page)
+  await expect(row('Audio 2').getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(1)
+  await expect(row('Audio 1').getByRole('button', { name: 'Select clip synced.mp4' })).toHaveCount(1)
+})
+
+test('drags segments in time and between matching lines without moving associated audio', async ({ page }) => {
+  await page.goto('/')
+  await addSyncedVideo(page)
+  await page.getByRole('button', { name: '+ Video track' }).click()
+  const row = (name) => page.locator('.track-row').filter({ has: page.getByRole('button', { name: `Select track ${name}` }) })
+  const clip = row('Video 1').getByRole('button', { name: 'Select clip synced.mp4' })
+  const position = (item) => item.locator('..').evaluate((element) => parseFloat(element.style.left))
+  async function drag(item, dx, target) {
+    const box = await item.boundingBox()
+    const targetBox = target ? await target.boundingBox() : box
+    await page.mouse.move(box.x + 30, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + 30 + dx, targetBox.y + targetBox.height / 2, { steps: 10 })
+    await page.mouse.up()
+  }
+  await drag(clip, 80)
+  await expect.poll(() => position(clip)).toBeCloseTo(80, 1)
+  await expect(row('Audio 1').getByRole('button', { name: 'Select clip synced.mp4' }).locator('..')).toHaveCSS('left', '0px')
+  await drag(clip, 0, row('Audio 1'))
+  await expect(page.getByRole('status')).toContainText('matching')
+  await expect.poll(() => position(clip)).toBeCloseTo(80, 1)
+  await drag(clip, 80, row('Video 2'))
+  const moved = row('Video 2').getByRole('button', { name: 'Select clip synced.mp4' }).first()
+  await expect(clip).toHaveCount(0)
+  await expect.poll(() => position(moved)).toBeCloseTo(160, 1)
+  await addSyncedVideo(page)
+  const later = row('Video 2').getByRole('button', { name: 'Select clip synced.mp4' }).nth(1)
+  await drag(later, -80)
+  await expect(page.getByRole('status')).toContainText('overlap')
+  await expect.poll(() => position(later)).toBeCloseTo(320, 1)
+  await moved.click()
+  await expect(page.getByLabel('Clip start (seconds)', { exact: true })).toHaveValue('2')
+})
+
+test('touch slides a segment while cancellation leaves timing unchanged', async ({ browser }) => {
+  const context = await browser.newContext({ baseURL: 'http://127.0.0.1:5174', hasTouch: true, isMobile: true, viewport: { width: 375, height: 812 } })
+  try {
+    const page = await context.newPage()
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Inspector', exact: true }).click()
+    await addSyncedVideo(page)
+    await expect(page.getByRole('status')).toContainText('Added 1 item')
+    await page.getByRole('button', { name: 'Close inspector' }).click()
+    const clip = page.locator('.track-row').filter({ has: page.getByRole('button', { name: 'Select track Video 1' }) })
+      .getByRole('button', { name: 'Select clip synced.mp4' })
+    const box = await clip.boundingBox()
+    const cdp = await context.newCDPSession(page)
+    const point = { x: box.x + 30, y: box.y + box.height / 2 }
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, x: point.x + 40 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+    await expect(clip.locator('..')).toHaveCSS('left', '0px')
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ ...point, x: point.x + 40 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(clip.locator('..')).toHaveCSS('left', '40px')
+    await expect(clip).toContainText('2.00s')
+    await expect(page.locator('.move-preview')).toHaveCount(0)
+  } finally { await context.close() }
+})
+
 test('shift-selects audio and video for synchronized speed and range edits', async ({ page }) => {
   await page.goto('/')
   await addSyncedVideo(page)

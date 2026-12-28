@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { ChangeEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { inspectMedia, inspectMusic, inspectVideoAudio } from './media'
 import { renderLayeredProject } from './layeredRender'
-import { deleteRange, exportDimensions, insertClip, projectDuration, resizeClip, sliceClip } from './project'
+import { addVideoClip, deleteRange, exportDimensions, insertClip, moveTimelineClip, projectDuration, resizeClip, sliceClip } from './project'
 import type { AudioClip, AudioTrack, Clip, Track, VideoTrack, VisualClip } from './project'
 import { FPS } from './timeline'
 import { applySegmentDraft, draftFromClip, updateDraft } from './segmentDraft'
@@ -15,10 +15,9 @@ import type { GroupClipboard } from './groupEdit'
 import './App.css'
 
 const PIXELS_PER_SECOND = 80
-const TRACKS_PER_PAGE = 3
 const zoomLevels = [40, 80, 160, 320, 640, 1280, 1920]
 const initialTracks: Track[] = [
-  { id: 'video-1', kind: 'video', name: 'Video 1', clips: [], opacity: 1, scale: 1, x: 0, y: 0 },
+  { id: 'video-1', kind: 'video', audioTrackId: 'audio-1', name: 'Video 1', clips: [], opacity: 1, scale: 1, x: 0, y: 0 },
   { id: 'audio-1', kind: 'audio', name: 'Audio 1', clips: [], volume: 1 },
 ]
 
@@ -75,7 +74,6 @@ function Studio() {
   const [selectionEnd, setSelectionEnd] = useState(0)
   const [clipboard, setClipboard] = useState<Clip | null>(null)
   const [groupClipboard, setGroupClipboard] = useState<GroupClipboard | null>(null)
-  const [page, setPage] = useState(0)
   const [pixelsPerSecond, setPixelsPerSecond] = useState(PIXELS_PER_SECOND)
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [orientation, setOrientation] = useState<'landscape' | 'portrait'>('landscape')
@@ -102,11 +100,17 @@ function Studio() {
   const recordRequestRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
   const dragRef = useRef<{ trackId: string; clipId: string; x: number; duration: number } | null>(null)
+  const timelineRef = useRef<HTMLDivElement>(null)
+  const moveRef = useRef<{
+    trackId: string; clipId: string; x: number; y: number; start: number; scrollLeft: number; active: boolean
+  } | null>(null)
+  const [movePreview, setMovePreview] = useState<{ clipId: string; trackId: string; start: number } | null>(null)
   const longPressRef = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null)
   const suppressClickRef = useRef<string | null>(null)
 
   const selectedTrack = tracks.find((track) => track.id === selectedTrackId)
   const selectedClip = selectedTrack?.clips.find((clip) => clip.id === selectedClipId)
+  const movingClip = movePreview ? tracks.flatMap<Clip>((track) => track.clips).find((clip) => clip.id === movePreview.clipId) : null
   const selectedEntries = tracks.flatMap((track) => track.clips
     .filter((clip) => selectedClipIds.includes(clip.id)).map((clip) => ({ trackId: track.id, clip })))
   const isGroup = selectedEntries.length > 1
@@ -114,7 +118,6 @@ function Studio() {
   const loading = pending > 0
   const duration = projectDuration(tracks)
   const visualCount = tracks.reduce((count, track) => count + (track.kind === 'video' ? track.clips.length : 0), 0)
-  const pageCount = Math.max(1, Math.ceil(tracks.length / TRACKS_PER_PAGE))
   const tickStep = Math.max(1, Math.ceil(duration / 200))
   const frame = visualCount ? exportDimensions(tracks, orientation) : { width: 16, height: 9 }
   let draftError = ''
@@ -137,6 +140,15 @@ function Studio() {
     abortRef.current?.abort()
   }, [])
   useEffect(() => () => { if (result) URL.revokeObjectURL(result) }, [result])
+  useEffect(() => {
+    const row = timelineRef.current?.querySelector<HTMLElement>(`[data-track-id="${selectedTrackId}"]`)
+    const scroll = timelineRef.current
+    if (!row || !scroll) return
+    const bounds = row.getBoundingClientRect()
+    const viewport = scroll.getBoundingClientRect()
+    if (bounds.top < viewport.top) scroll.scrollTop += bounds.top - viewport.top
+    else if (bounds.bottom > viewport.bottom) scroll.scrollTop += bounds.bottom - viewport.bottom
+  }, [selectedTrackId, tracks.length])
   useEffect(() => {
     const video = inspectorCameraRef.current
     if (cameraActive && video) video.srcObject = streamRef.current
@@ -165,8 +177,6 @@ function Studio() {
     if (!draftDirty) setDraft(clip ? draftFromClip(clip) : null)
     setSelectionStart(0)
     setSelectionEnd(clip?.duration ?? 0)
-    const index = tracksRef.current.findIndex((track) => track.id === trackId)
-    if (index >= 0) setPage(Math.floor(index / TRACKS_PER_PAGE))
     if (open) setInspectorOpen(true)
   }
 
@@ -247,7 +257,52 @@ function Studio() {
     resize(drag.trackId, drag.clipId, drag.duration + (event.clientX - drag.x) / pixelsPerSecond)
   }
 
-  async function addVisuals(files: File[], imageDuration = 3, targetId = selectedTrackId, separateAudioTrack = false) {
+  function startMove(event: ReactPointerEvent<HTMLButtonElement>, track: Track, clip: Clip) {
+    suppressClickRef.current = null
+    startLongPress(event, track.id, clip.id)
+    if (event.button !== 0 || busy || loading || draftDirty || multiSelecting || event.shiftKey || event.ctrlKey || event.metaKey) return
+    event.currentTarget.setPointerCapture(event.pointerId)
+    moveRef.current = { trackId: track.id, clipId: clip.id, x: event.clientX, y: event.clientY,
+      start: clip.start, scrollLeft: timelineRef.current?.scrollLeft ?? 0, active: false }
+  }
+
+  function updateMove(event: ReactPointerEvent<HTMLButtonElement>) {
+    const drag = moveRef.current
+    if (!drag || multiSelecting) return
+    if (!drag.active && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) < 10) return
+    cancelLongPress()
+    drag.active = true
+    suppressClickRef.current = drag.clipId
+    const scroll = timelineRef.current
+    if (scroll) {
+      const bounds = scroll.getBoundingClientRect()
+      if (event.clientY < bounds.top + 24) scroll.scrollTop -= 12
+      else if (event.clientY > bounds.bottom - 24) scroll.scrollTop += 12
+      if (event.clientX < bounds.left + 150) scroll.scrollLeft -= 12
+      else if (event.clientX > bounds.right - 24) scroll.scrollLeft += 12
+    }
+    const lane = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>('.track-lane')
+    const trackId = lane?.closest<HTMLElement>('[data-track-id]')?.dataset.trackId ?? ''
+    const delta = event.clientX - drag.x + (scroll?.scrollLeft ?? 0) - drag.scrollLeft
+    setMovePreview({ clipId: drag.clipId, trackId, start: Math.max(0, Math.round((drag.start + delta / pixelsPerSecond) * FPS) / FPS) })
+  }
+
+  function finishMove(cancel = false) {
+    cancelLongPress()
+    const drag = moveRef.current
+    moveRef.current = null
+    setMovePreview(null)
+    if (cancel || !drag?.active || !movePreview) return
+    try {
+      if (!movePreview.trackId) throw new Error('Drop the clip inside a matching track.')
+      const next = moveTimelineClip(tracksRef.current, drag.trackId, drag.clipId, movePreview.trackId, movePreview.start)
+      commit(next)
+      select(movePreview.trackId, drag.clipId, false)
+      setMessage('Clip moved.')
+    } catch (error) { setMessage(messageOf(error)) }
+  }
+
+  async function addVisuals(files: File[], imageDuration = 3, targetId = selectedTrackId) {
     if (!files.length) return
     setPending((count) => count + 1)
     const errors: string[] = []
@@ -266,33 +321,21 @@ function Studio() {
             ? { ...item, start }
             : { ...item, start, duration: item.trimEnd - item.trimStart, sourceStart: item.trimStart,
               sourceEnd: item.trimEnd, sourceDuration: item.sourceDuration ?? item.trimEnd, speed: 1 }
-          let next: Track[] = current.map((track) => track.id === target.id && track.kind === 'video'
-            ? { ...track, clips: [...track.clips, clip] } : track)
+          let sound: AudioClip | null = null
           if (audio) {
             const audioStart = start + Math.max(0, audio.offset)
             const sourceStart = Math.max(0, -audio.offset)
             const sourceEnd = Math.min(audio.duration, clip.duration - audio.offset)
             const audioDuration = sourceEnd - sourceStart
             if (audioDuration < 1 / FPS) throw new Error(`${file.name}: audio is too short to place on the timeline.`)
-            const sound: AudioClip = { id: crypto.randomUUID(), kind: 'audio', file, start: audioStart,
+            sound = { id: crypto.randomUUID(), kind: 'audio', file, start: audioStart,
               duration: audioDuration, sourceStart, sourceEnd, sourceDuration: audio.duration, pitch: 0 }
-            let audioTrack = separateAudioTrack ? undefined : next.find((track): track is AudioTrack => track.kind === 'audio' &&
-              track.clips.every((other) => other.start + other.duration <= audioStart + 1e-8 ||
-                other.start >= audioStart + audioDuration - 1e-8))
-            if (!audioTrack) {
-              const created = newTrack('audio', next)
-              if (created.kind !== 'audio') throw new Error('Could not create an audio track.')
-              audioTrack = created
-              if (separateAudioTrack) {
-                const index = next.findIndex((track) => track.kind === 'audio')
-                next = [...next]
-                next.splice(index < 0 ? next.length : index, 0, audioTrack)
-              } else next = [...next, audioTrack]
-            }
-            const targetAudioId = audioTrack.id
-            next = next.map((track) => track.id === targetAudioId && track.kind === 'audio'
-              ? { ...track, clips: [...track.clips, sound].sort((a, b) => a.start - b.start) } : track)
           }
+          const next = addVideoClip(current, target.id, clip, sound, () => {
+            const created = newTrack('audio', current)
+            if (created.kind !== 'audio') throw new Error('Could not create an audio track.')
+            return created
+          })
           commit(next)
           if (!orientationInitialized.current) {
             orientationInitialized.current = true
@@ -421,7 +464,7 @@ function Studio() {
         if (!chunks.length || !mime.startsWith('video/')) { setMessage('The camera did not produce a video.'); return }
         cameraCount.current++
         const extension = mime === 'video/mp4' ? 'mp4' : 'webm'
-        void addVisuals([new File(chunks, `camera-video-${cameraCount.current}.${extension}`, { type: mime })], 3, selectedTrackId, withAudio)
+        void addVisuals([new File(chunks, `camera-video-${cameraCount.current}.${extension}`, { type: mime })], 3, selectedTrackId)
       }
       recorder.start()
       setRecording(true)
@@ -555,7 +598,6 @@ function Studio() {
       }
       commit(next)
       setSelectedTrackId(targetId)
-      setPage(Math.floor(next.findIndex((track) => track.id === targetId) / TRACKS_PER_PAGE))
       setMessage('Selected clips moved to the track.')
     } catch (error) { setMessage(messageOf(error)) }
   }
@@ -585,27 +627,12 @@ function Studio() {
     if (other < 0 || other >= next.length) { setMessage(`The track is already ${direction < 0 ? 'first' : 'last'} among its type.`); return }
     ;[next[index], next[other]] = [next[other], next[index]]
     commit(next)
-    setPage(Math.floor(other / TRACKS_PER_PAGE))
   }
 
   function moveClipToTrack(targetId: string) {
     if (!selectedClip || !selectedTrack || targetId === selectedTrack.id) return
     try {
-      const current = tracksRef.current
-      const target = current.find((track) => track.id === targetId)
-      if (!target || (target.kind === 'audio') !== (selectedClip.kind === 'audio')) throw new Error('Choose a matching track.')
-      if (target.clips.some((clip) => clip.start < selectedClip.start + selectedClip.duration - 1e-8 &&
-          clip.start + clip.duration > selectedClip.start + 1e-8)) throw new Error('The destination track already has a clip at this time.')
-      const next = current.map((track): Track => {
-        if (track.id === selectedTrack.id) {
-          if (track.kind === 'video') return { ...track, clips: track.clips.filter((clip) => clip.id !== selectedClip.id) }
-          return { ...track, clips: track.clips.filter((clip) => clip.id !== selectedClip.id) }
-        }
-        if (track.id !== targetId) return track
-        if (track.kind === 'video' && selectedClip.kind !== 'audio') return { ...track, clips: [...track.clips, selectedClip] }
-        if (track.kind === 'audio' && selectedClip.kind === 'audio') return { ...track, clips: [...track.clips, selectedClip] }
-        throw new Error('Choose a matching track.')
-      })
+      const next = moveTimelineClip(tracksRef.current, selectedTrack.id, selectedClip.id, targetId, selectedClip.start)
       commit(next)
       select(targetId, selectedClip.id)
       setMessage('Clip moved to the selected track.')
@@ -699,25 +726,23 @@ function Studio() {
               <button type="button" disabled={busy || loading || draftDirty || !selectedClip} onClick={() => removeSelection(false)}>Delete clip</button>
             </div>
           </div>
-          <div className="timeline-scroll" aria-label="Timeline tracks">
+          <div ref={timelineRef} className="timeline-scroll" aria-label="Timeline tracks" tabIndex={0}>
             <div className="timeline-content" style={{ width: Math.max(640, 130 + (Math.ceil(duration) + 2) * pixelsPerSecond) }}>
               <div className="ruler"><span className="track-label-spacer" />{Array.from({ length: Math.max(7, Math.ceil(duration / tickStep) + 3) }, (_, index) =>
                 <span key={index} style={{ left: 130 + index * tickStep * pixelsPerSecond }}>{index * tickStep}s</span>)}</div>
-              {tracks.slice(page * TRACKS_PER_PAGE, (page + 1) * TRACKS_PER_PAGE).map((track) =>
-                <div key={track.id} className={`track-row ${selectedTrackId === track.id ? 'track-selected' : ''}`}>
+              {tracks.map((track) =>
+                <div key={track.id} data-track-id={track.id} className={`track-row ${selectedTrackId === track.id ? 'track-selected' : ''}`}>
                   <button type="button" className="track-name" onClick={() => { if (!multiSelecting) select(track.id, null) }} aria-label={`Select track ${track.name}`}>
                     <span>{track.kind === 'video' ? '▣' : '♫'}</span><strong>{track.name}</strong><small>{track.kind}</small>
                   </button>
                   <div className={`track-lane ${track.kind}`} style={{ backgroundSize: `${pixelsPerSecond}px 100%` }} onClick={() => { if (!multiSelecting) select(track.id, null) }}>
-                    {track.clips.map((clip) => <div key={clip.id} className={`timeline-clip ${selectedClipIds.includes(clip.id) ? 'selected' : ''}`}
+                    {track.clips.map((clip) => <div key={clip.id} className={`timeline-clip ${selectedClipIds.includes(clip.id) ? 'selected' : ''} ${movePreview?.clipId === clip.id ? 'moving' : ''}`}
                       style={{ left: clip.start * pixelsPerSecond, width: clip.duration * pixelsPerSecond }}>
                       <button type="button" className="clip-select" aria-label={`Select clip ${clip.file.name}`} aria-pressed={selectedClipIds.includes(clip.id)}
-                        onPointerDown={(event) => startLongPress(event, track.id, clip.id)}
-                        onPointerMove={(event) => {
-                          const press = longPressRef.current
-                          if (press && Math.hypot(event.clientX - press.x, event.clientY - press.y) > 10) cancelLongPress()
-                        }}
-                        onPointerUp={cancelLongPress} onPointerCancel={() => { cancelLongPress(); suppressClickRef.current = null }}
+                        onPointerDown={(event) => startMove(event, track, clip)}
+                        onPointerMove={updateMove}
+                        onPointerUp={() => finishMove()} onPointerCancel={() => finishMove(true)}
+                        onLostPointerCapture={() => { if (moveRef.current) finishMove(true) }}
                         onContextMenu={(event) => event.preventDefault()}
                         onClick={(event) => {
                           event.stopPropagation()
@@ -743,6 +768,10 @@ function Studio() {
                           }
                         }}><span /></button>
                     </div>)}
+                    {movePreview?.trackId === track.id && movingClip && <div className="timeline-clip move-preview" aria-hidden="true"
+                      style={{ left: movePreview.start * pixelsPerSecond, width: movingClip.duration * pixelsPerSecond }}>
+                      <span>{movingClip.file.name}<br />{movePreview.start.toFixed(2)}s</span>
+                    </div>}
                   </div>
                 </div>)}
             </div>
@@ -755,11 +784,6 @@ function Studio() {
                 if (multiSelecting) { setMultiSelecting(false); if (selectedClipIds.length) setInspectorOpen(true) }
                 else { setMultiSelecting(true); setInspectorOpen(false) }
               }}>{multiSelecting ? selectedClipIds.length ? `Edit ${selectedClipIds.length} selected` : 'Done selecting' : 'Select multiple'}</button>
-            </div>
-            <div className="track-pages">
-              <button type="button" aria-label="Previous tracks" disabled={page === 0} onClick={() => setPage(page - 1)}>↑</button>
-              <span>{page + 1}/{pageCount}</span>
-              <button type="button" aria-label="Next tracks" disabled={page >= pageCount - 1} onClick={() => setPage(page + 1)}>↓</button>
             </div>
           </div>
         </div>
@@ -807,6 +831,9 @@ function Studio() {
           {selectedTrack && !isGroup && <section className="inspector-section">
             <div className="section-title"><h3>{selectedTrack.name}</h3><span>{selectedTrack.kind} track</span></div>
             <p className="hint">{selectedTrack.kind === 'video' ? 'Tracks higher in the list appear on top.' : 'Audio tracks play simultaneously.'}</p>
+            {selectedTrack.kind === 'video' && <p className="hint">Associated audio line: {tracks.find((track) => track.id === selectedTrack.audioTrackId)?.name ?? 'created when importing audio'}.
+              {' '}Audio and video can be edited or deleted independently.</p>}
+            {selectedTrack.kind === 'audio' && <p className="hint">Associated video line: {tracks.find((track) => track.kind === 'video' && track.audioTrackId === selectedTrack.id)?.name ?? 'none'}.</p>}
             {selectedTrack.kind === 'video' ? <>
               <label>Opacity: {Math.round(selectedTrack.opacity * 100)}%<input type="range" min="0" max="100" value={selectedTrack.opacity * 100}
                 onChange={(event) => editTrack(selectedTrack.id, (track) => track.kind === 'video' ? { ...track, opacity: Number(event.target.value) / 100 } : track)} /></label>
@@ -821,6 +848,7 @@ function Studio() {
             <button type="button" disabled={busy || loading || draftDirty || (selectedTrack.kind === 'video' && tracks.filter((track) => track.kind === 'video').length === 1)}
               onClick={() => {
                 const next = tracksRef.current.filter((track) => track.id !== selectedTrack.id)
+                  .map((track) => track.kind === 'video' && track.audioTrackId === selectedTrack.id ? { ...track, audioTrackId: undefined } : track)
                 commit(next)
                 select(next[0].id, null)
               }}>Delete track</button>

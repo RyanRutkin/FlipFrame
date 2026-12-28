@@ -1,9 +1,55 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { cropPixels } from '../src/timeline.ts'
-import { deleteRange, exportDimensions, frameBoundary, projectDuration, resizeClip, sliceClip } from '../src/project.ts'
+import { addVideoClip, deleteRange, exportDimensions, frameBoundary, moveTimelineClip, projectDuration, resizeClip, sliceClip } from '../src/project.ts'
 import { applySegmentDraft, draftFromClip, updateDraft } from '../src/segmentDraft.ts'
 import { applyGroupDrafts, copyGroup, deleteGroup, groupOverlap, pasteGroup } from '../src/groupEdit.ts'
+
+test('video imports use one associated audio track and replace it only on conflict or deletion', () => {
+  const video = { id: 'video', kind: 'video', audioTrackId: 'audio', clips: [] }
+  const audio = { id: 'audio', kind: 'audio', clips: [], volume: 1 }
+  const unrelated = { ...audio, id: 'unrelated' }
+  const clip = { id: 'v1', kind: 'video', start: 0, duration: 2 }
+  const sound = { id: 'a1', kind: 'audio', start: 0, duration: 2 }
+  let creations = 0
+  const create = () => ({ ...audio, id: `new-${++creations}`, clips: [] })
+  let tracks = addVideoClip([video, audio, unrelated], 'video', clip, sound, create)
+  assert.equal(creations, 0)
+  assert.equal(tracks[1].clips[0].id, 'a1')
+  tracks = addVideoClip(tracks, 'video', { ...clip, id: 'v2', start: 2 }, { ...sound, id: 'a2', start: 2 }, create)
+  assert.equal(creations, 0)
+  assert.deepEqual(tracks[1].clips.map((item) => item.id), ['a1', 'a2'])
+  tracks[1] = { ...tracks[1], clips: [{ ...sound, duration: 8 }] }
+  const replaced = addVideoClip(tracks, 'video', { ...clip, start: 4 }, { ...sound, start: 4 }, create)
+  assert.equal(replaced[0].audioTrackId, 'new-1')
+  assert.equal(replaced.find((track) => track.id === 'audio').clips[0].duration, 8)
+  assert.equal(replaced.find((track) => track.id === 'unrelated').clips.length, 0)
+  const deleted = replaced.filter((track) => track.id !== 'new-1')
+  const restored = addVideoClip(deleted, 'video', { ...clip, start: 6 }, { ...sound, start: 6 }, create)
+  assert.equal(restored[0].audioTrackId, 'unrelated')
+  assert.equal(restored.find((track) => track.id === 'unrelated').clips[0].start, 6)
+})
+
+test('timeline moves preserve identity and source timing, reject overlaps and mismatched tracks atomically', () => {
+  const clip = { id: 'clip', kind: 'video', start: 0, duration: 2, sourceStart: 1, sourceEnd: 3, speed: 1 }
+  const tail = { ...clip, id: 'tail', start: 4 }
+  const tracks = [
+    { id: 'source', kind: 'video', audioTrackId: 'audio', clips: [clip, tail] },
+    { id: 'destination', kind: 'video', clips: [] },
+    { id: 'audio', kind: 'audio', clips: [] },
+  ]
+  const slid = moveTimelineClip(tracks, 'source', 'clip', 'source', 2)
+  assert.deepEqual(slid[0].clips.map((item) => item.start), [2, 4])
+  const moved = moveTimelineClip(slid, 'source', 'clip', 'destination', 1)
+  assert.deepEqual(moved[1].clips[0], { ...clip, start: 1 })
+  assert.equal(moved[0].audioTrackId, 'audio')
+  assert.deepEqual(moved[0].clips, [tail])
+  assert.throws(() => moveTimelineClip(tracks, 'source', 'clip', 'source', 3), /overlap/i)
+  assert.throws(() => moveTimelineClip(tracks, 'source', 'clip', 'audio', 0), /matching/i)
+  assert.throws(() => moveTimelineClip(tracks, 'source', 'clip', 'destination', -1), /position/i)
+  assert.throws(() => moveTimelineClip(tracks, 'source', 'clip', 'missing', 0), /track/i)
+  assert.deepEqual(tracks[0].clips, [clip, tail])
+})
 
 test('group edits preserve start offsets and validate all tracks atomically', () => {
   const image = (id, start) => ({ id, kind: 'image', file: {}, start, duration: 2, width: 100, height: 100, crop: { x: 0, y: 0, width: 100, height: 100 } })
